@@ -2,7 +2,8 @@ import AppKit
 
 /// Nhìn tab đang mở trong trình duyệt. Chỉ đọc địa chỉ tab, chỉ khi trình duyệt đang ở trước mặt.
 final class BrowserWatcher {
-    var onFigmaTab: ((FigmaLink) -> Void)?
+    var onFigmaTab: ((FigmaLink) -> Bool)?      // trả về false nếu đang bận, chưa hỏi được
+    var onCommunityCopy: ((FigmaLink) -> Bool)?
 
     private static let chromeLike: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary", "com.brave.Browser",
@@ -15,8 +16,7 @@ final class BrowserWatcher {
     private var access: [String: Access] = [:]
     private var scripts: [String: NSAppleScript] = [:]
     private var timer: Timer?
-    private var current = ""                    // file đang mở ở tab trước mặt
-    private var offeredAt: [String: Date] = [:]
+    private var tabs = TabWatch()
 
     var isRunning: Bool { timer != nil }
 
@@ -32,11 +32,11 @@ final class BrowserWatcher {
         timer?.invalidate()
         timer = nil
         access.removeAll()
-        current = ""
+        tabs.forgetTab()
     }
 
     /// File vừa được mở bằng cách khác thì không hỏi lại.
-    func skip(_ link: FigmaLink) { offeredAt[link.key] = Date() }
+    func skip(_ link: FigmaLink) { tabs.skip(link) }
 
     private func look() {
         guard let app = NSWorkspace.shared.frontmostApplication, let id = app.bundleIdentifier,
@@ -46,12 +46,11 @@ final class BrowserWatcher {
         case .asking, .denied: return
         case nil: ask(id); return
         }
-        guard let text = activeTab(id), let link = LinkParser.fileOnWeb(text) else { current = ""; return }
-        guard link.key != current else { return }
-        current = link.key
-        if let before = offeredAt[link.key], Date().timeIntervalSince(before) < 300 { return }
-        offeredAt[link.key] = Date()
-        onFigmaTab?(link)
+        switch tabs.step(activeTab(id)) {
+        case .nothing: break
+        case .ask(let link): if onFigmaTab?(link) == false { tabs.retry(link) }
+        case .jump(let link): if onCommunityCopy?(link) == true { closeCopy(link.key, in: id, tries: 15) }
+        }
     }
 
     /// Xin quyền ngay với trình duyệt đang chạy, để hộp thoại hiện đúng lúc hướng dẫn nói tới nó.
@@ -77,6 +76,30 @@ final class BrowserWatcher {
                 self?.access[id] = ok ? .allowed : .denied
                 done?()
             }
+        }
+    }
+
+    /// Bản sao đã sang app thì dọn tab web của nó. Chỉ đóng khi Figma desktop đã ở trước mặt,
+    /// tab đó vẫn đang là bản sao, và cửa sổ còn tab khác. Không thì để nguyên.
+    private func closeCopy(_ key: String, in id: String, tries: Int) {
+        guard tries > 0, !key.isEmpty, key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            guard front.hasPrefix("com.figma.") else { self?.closeCopy(key, in: id, tries: tries - 1); return }
+            let tab = Self.safariLike.contains(id) ? "current tab" : "active tab"
+            var error: NSDictionary?
+            NSAppleScript(source: """
+            with timeout of 2 seconds
+              tell application id "\(id)"
+                repeat with w in windows
+                  if (count of tabs of w) > 1 and (URL of \(tab) of w) contains "figma.com/" and (URL of \(tab) of w) contains "/\(key)" then
+                    close \(tab) of w
+                    return
+                  end if
+                end repeat
+              end tell
+            end timeout
+            """)?.executeAndReturnError(&error)
         }
     }
 

@@ -280,7 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         watchDrags()
         watchCopies()
-        browserWatcher.onFigmaTab = { [weak self] in self?.foundOnWeb($0) }
+        browserWatcher.onFigmaTab = { [weak self] in self?.foundOnWeb($0) ?? true }
+        browserWatcher.onCommunityCopy = { [weak self] in self?.jumpFromCommunity($0) ?? true }
         let guided = defaults.bool(forKey: "guided")
         // Người mới thì đợi tới bước xin quyền trong hướng dẫn rồi mới đọc tab
         if guided, flag("asksOnWeb") { browserWatcher.start() }
@@ -606,10 +607,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Lỡ mở file Figma trên web
 
-    private func foundOnWeb(_ link: FigmaLink) {
-        guard watchTimer == nil, !guiding else { return }
-        if let mode = island?.mode, mode != .hidden, mode != .closing { return }
+    private func foundOnWeb(_ link: FigmaLink) -> Bool {
+        guard watchTimer == nil, !guiding else { return false }
+        if let mode = island?.mode, mode != .hidden, mode != .closing { return false }
         ask([link], detail: "Đang mở trên web, chuyển sang Figma?")
+        return true
+    }
+
+    /// Bạn vừa bấm Open in Figma ở trang Community: đưa bản sao vào app luôn, không hỏi.
+    private func jumpFromCommunity(_ link: FigmaLink) -> Bool {
+        guard !guiding else { return false }
+        open([link], at: nil)
+        return true
     }
 
     // MARK: Link được bấm ở app khác (khi FigDrop là trình duyệt mặc định)
@@ -836,8 +845,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Chạy
 
 if CommandLine.arguments.contains("--test") {
-    let links = runLinkTests(), update = UpdateChecker.selfTest()
-    exit(links && update ? 0 : 1)
+    let links = runLinkTests(), update = UpdateChecker.selfTest(), tabs = TabWatch.selfTest()
+    exit(links && update && tabs ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--status") {

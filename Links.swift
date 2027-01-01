@@ -55,6 +55,11 @@ enum LinkParser {
         return link
     }
 
+    static func isCommunityPage(_ text: String) -> Bool {
+        guard let url = URL(string: text), hosted(url, by: "figma.com") else { return false }
+        return url.pathComponents.count > 2 && url.pathComponents[1].lowercased() == "community"
+    }
+
     private static let pattern = try! NSRegularExpression(
         pattern: #"(?<![\w.\-])(?:(?:https?://)?(?:www\.)?figma\.com/|figma://)[^\s"'<>()\[\]]+"#,
         options: [.caseInsensitive])
@@ -126,6 +131,77 @@ enum LinkParser {
             .replacingOccurrences(of: "-", with: " ")
             .split(separator: " ").joined(separator: " ")
         return name.isEmpty ? fallback : name
+    }
+}
+
+/// Theo dõi tab trình duyệt. Vừa xem trang Community rồi hiện ra một bản sao "(Community)" mới
+/// nghĩa là bạn vừa bấm Open in Figma: nhảy thẳng vào app. File khác thì hỏi.
+struct TabWatch {
+    enum Step: Equatable { case nothing, ask(FigmaLink), jump(FigmaLink) }
+    private var current = ""
+    private var communityAt: Date?
+    private var waiting: (key: String, since: Date)?
+    private var seen: [String: Date] = [:]
+
+    mutating func step(_ text: String?, now: Date = Date()) -> Step {
+        guard let text = text, let link = LinkParser.fileOnWeb(text) else {
+            current = ""
+            if let text = text, LinkParser.isCommunityPage(text) { communityAt = now }
+            return .nothing
+        }
+        guard link.key != current else { return .nothing }
+        let fromCommunity = seen[link.key] == nil && communityAt.map { now.timeIntervalSince($0) < 120 } == true
+        if fromCommunity {
+            let path = link.url.path.split(separator: "/")
+            if path.count < 2 {
+                // Tab vừa mở, địa chỉ chưa có tên file: đợi thêm chút
+                if waiting?.key != link.key { waiting = (link.key, now) }
+                if let since = waiting?.since, now.timeIntervalSince(since) < 5 { return .nothing }
+            } else if path[path.count - 1].lowercased().contains("community") {
+                mark(link, now)
+                communityAt = nil
+                return .jump(link)
+            }
+        }
+        let before = seen[link.key]
+        mark(link, now)
+        if let before = before, now.timeIntervalSince(before) < 300 { return .nothing }
+        return .ask(link)
+    }
+
+    private mutating func mark(_ link: FigmaLink, _ now: Date) {
+        current = link.key
+        seen[link.key] = now
+        waiting = nil
+    }
+
+    /// Đã mở bằng cách khác: không hỏi lại.
+    mutating func skip(_ link: FigmaLink, now: Date = Date()) { seen[link.key] = now }
+    /// Lúc đó giọt kính đang bận: lần nhìn sau hỏi lại.
+    mutating func retry(_ link: FigmaLink) { seen[link.key] = nil; current = "" }
+    mutating func forgetTab() { current = "" }
+
+    static func selfTest() -> Bool {
+        let page = "https://www.figma.com/community/file/1/icons", t = Date()
+        func run(_ steps: [(Double, String)]) -> [String] {
+            var watch = TabWatch()
+            return steps.map {
+                switch watch.step($0.1, now: t.addingTimeInterval($0.0)) {
+                case .nothing: return "-"
+                case .ask: return "hỏi"
+                case .jump: return "nhảy"
+                }
+            }
+        }
+        let copy = "https://www.figma.com/design/K/Icons--Community-?node-id=0-1", own = "https://www.figma.com/design/M/App"
+        let ok = run([(0, page), (1, copy), (2, copy)]) == ["-", "nhảy", "-"]
+            && run([(0, page), (1, "https://www.figma.com/design/K"), (2, copy)]) == ["-", "-", "nhảy"]
+            && run([(0, page), (1, own)]) == ["-", "hỏi"]
+            && run([(0, copy), (1, page), (2, copy)]) == ["hỏi", "-", "-"]
+            && run([(0, page), (200, copy)]) == ["-", "hỏi"]
+            && run([(0, own), (1, page), (2, own), (400, page), (401, own)]) == ["hỏi", "-", "-", "-", "hỏi"]
+        print(ok ? "Kiểm tra bản sao Community: đạt" : "Kiểm tra bản sao Community: có lỗi")
+        return ok
     }
 }
 
