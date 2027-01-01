@@ -141,7 +141,7 @@ static Layer guideFace(int i) {
 struct App {
     HWND wnd = 0; Island is; HDC mem = 0; HBITMAP bmp = 0; uint32_t* bits = nullptr; int pw = 0, ph = 0; POINT at{}; RECT mon{};
     vector<Link> offered; bool pressed = false, trying = false, guiding = false, zone = false, dragIn = false, shown = false; int step = -1;
-    DWORD clipSeq = 0;  string curTab; std::map<string, DWORD> asked; bool tabBusy = false; ULONGLONG lastTab = 0; LARGE_INTEGER freq{}, last{}; Release rel; bool offerUp = false, loading = false;
+    DWORD clipSeq = 0;  TabWatch tabs; bool tabBusy = false; ULONGLONG lastTab = 0; LARGE_INTEGER freq{}, last{}; Release rel; bool offerUp = false, loading = false;
 
     void pickMonitor() {
         POINT p; GetCursorPos(&p); HMONITOR m = MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY); MONITORINFO mi{ sizeof mi }; GetMonitorInfoW(m, &mi); mon = mi.rcMonitor;
@@ -179,7 +179,7 @@ struct App {
     void remember(const Link& l) { string all = utf8(regGet(HKEY_CURRENT_USER, SETTINGS, L"recents")), out = l.name + "\t" + l.url + "\n"; int n = 1; for (auto& r : split(all, '\n')) if (n < 8 && r.size() < 200 && r.substr(r.find('\t') + 1) != l.url) { out += r + "\n"; n++; } regSet(SETTINGS, L"recents", wide(out)); }
     void open(vector<Link> v, float x = -1e6f, float y = 0) {
         if (trying) { trying = false; finish(L"Đang mở trong Figma", L"Link mẫu", true, false, x, y); guiding = true; is.at(1.1f, [this] { guide(1); }); return; }
-        vector<Link> files, web; for (auto& l : v) { (l.web ? web : files).push_back(l); remember(l); asked[l.key()] = GetTickCount(); }
+        vector<Link> files, web; for (auto& l : v) { (l.web ? web : files).push_back(l); remember(l); tabs.seen[l.key()] = GetTickCount64() / 1000.0; }
         for (auto& l : web) openWeb(l.url);
         if (files.empty()) { finish(L"Đang mở trên web", wide(web[0].name), true, true, x, y); return; }
         if (!figmaInstalled()) { finish(L"Chưa cài Figma desktop", L"Cài app Figma rồi thử lại", false, false, x, y); return; }
@@ -203,7 +203,7 @@ struct App {
     // Nhận ra tab Figma trong trình duyệt. Chỉ hỏi địa chỉ khi tiêu đề cửa sổ có chữ Figma.
     void lookTab() {
         if (!flag(L"web", false) || guiding || tabBusy || GetTickCount64() - lastTab < 800) return; lastTab = GetTickCount64();
-        HWND f = GetForegroundWindow(); wchar_t t[512]; GetWindowTextW(f, t, 512); if (!wcsstr(t, L"Figma")) { curTab.clear(); return; }
+        HWND f = GetForegroundWindow(); wchar_t t[512]; GetWindowTextW(f, t, 512); if (!wcsstr(t, L"Figma")) { tabs.current.clear(); return; }
         DWORD pid; GetWindowThreadProcessId(f, &pid); wstring n = processName(pid); bool ok = false;
         for (auto b : { L"chrome.exe", L"msedge.exe", L"brave.exe", L"browser.exe", L"vivaldi.exe", L"opera.exe", L"arc.exe", L"firefox.exe" }) ok |= n == b; if (!ok) return;
         tabBusy = true; HWND to = wnd;
@@ -217,7 +217,11 @@ struct App {
             CoUninitialize(); if (!PostMessageW(to, WM_TAB, 0, (LPARAM)out)) delete out;
         }).detach();
     }
-    void onTab(const wstring& u) { tabBusy = false; Link l; if (u.empty() || !fileOnWeb(utf8(u), l)) { curTab.clear(); return; } string k = l.key(); if (k == curTab) return; curTab = k; auto i = asked.find(k); if (i != asked.end() && GetTickCount() - i->second < 300000) return; if (is.mode != Island::hidden || dragIn) { curTab.clear(); return; } asked[k] = GetTickCount(); ask({ l }, L"Đang mở trên web, chuyển sang Figma?"); }
+    void onTab(const wstring& u) {
+        tabBusy = false; Link l; auto what = tabs.step(utf8(u), GetTickCount64() / 1000.0, l);
+        if (what == TabWatch::jump && !guiding) open({ l });   // vừa bấm Open in Figma ở trang Community
+        else if (what == TabWatch::ask) { if (is.mode != Island::hidden || dragIn) tabs.retry(l.key()); else ask({ l }, L"Đang mở trên web, chuyển sang Figma?"); }
+    }
 
     void idle() {
         bool held = GetAsyncKeyState(VK_LBUTTON) & 0x8000; POINT p; GetCursorPos(&p); static POINT from{}; static bool was = false; if (held && !was) from = p; was = held;
@@ -314,7 +318,7 @@ static void shortcut(const wstring& exe) {
 
 int WINAPI wWinMain(HINSTANCE in, HINSTANCE, LPWSTR, int) {
     int n; LPWSTR* a = CommandLineToArgvW(GetCommandLineW(), &n); wstring arg = n > 1 ? a[1] : L"";
-    if (arg == L"--test") { bool a = linkTests(), b = updateTests(); return a && b ? 0 : 1; }
+    if (arg == L"--test") { bool a = linkTests(), b = updateTests(), c = TabWatch::test(); return a && b && c ? 0 : 1; }
     if (auto f = (BOOL(WINAPI*)(HANDLE))(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")) f((HANDLE)-4); else SetProcessDPIAware();
     OleInitialize(0);
 #ifdef FIGDROP_SHOTS

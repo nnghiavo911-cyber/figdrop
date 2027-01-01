@@ -2,6 +2,7 @@
 // Cùng luật với bản Mac (Links.swift). Sửa một bên thì sửa cả hai.
 #pragma once
 #include <string>
+#include <map>
 #include <vector>
 #include <cctype>
 #include <cstdio>
@@ -143,6 +144,36 @@ inline bool fileOnWeb(std::string url, Link& out) {
     Link l; if (!convert(url, l) || l.web) return false;
     out = l; return true;
 }
+inline bool communityPage(std::string url) {
+    if (url.find("://") == std::string::npos) url = "https://" + url;
+    size_t s = url.find('/', url.find("://") + 3);
+    return hosted(url, "figma.com") && s != std::string::npos && starts(lower(url.substr(s)), "/community/");
+}
+// Cùng luật với TabWatch trong Links.swift: vừa xem trang Community rồi hiện bản sao "(Community)" mới thì nhảy thẳng.
+struct TabWatch {
+    enum Step { nothing, ask, jump };
+    std::string current, waiting; double communityAt = -1e9, waitSince = 0; std::map<std::string, double> seen;
+    void mark(const std::string& k, double now) { current = k; seen[k] = now; waiting.clear(); }
+    void retry(const std::string& k) { seen.erase(k); current.clear(); }
+    Step step(const std::string& url, double now, Link& l) {
+        if (url.empty() || !fileOnWeb(url, l)) { current.clear(); if (!url.empty() && communityPage(url)) communityAt = now; return nothing; }
+        std::string k = l.key(); if (k == current) return nothing;
+        auto it = seen.find(k); bool known = it != seen.end(); double before = known ? it->second : 0;
+        if (!known && now - communityAt < 120) {
+            std::string p = l.url.substr(0, l.url.find('?')); size_t a = p.find("://"), b = p.find('/', a + 3), c = b == std::string::npos ? b : p.find('/', b + 1);
+            if (c == std::string::npos || c + 1 >= p.size()) { if (waiting != k) { waiting = k; waitSince = now; } if (now - waitSince < 5) return nothing; }
+            else if (lower(p.substr(p.rfind('/'))).find("community") != std::string::npos) { mark(k, now); communityAt = -1e9; return jump; }
+        }
+        mark(k, now); return known && now - before < 300 ? nothing : ask;
+    }
+    static bool test() {
+        const char *page = "figma.com/community/file/1/icons", *copy = "figma.com/design/K/Icons--Community-?node-id=0-1", *own = "https://www.figma.com/design/M/App";
+        auto run = [](std::vector<std::pair<double, const char*>> v) { TabWatch w; std::string o; Link l; for (auto& s : v) o += "-?!"[w.step(s.second, s.first, l)]; return o; };
+        bool ok = run({ {0,page},{1,copy},{2,copy} }) == "-!-" && run({ {0,page},{1,"figma.com/design/K"},{2,copy} }) == "--!" && run({ {0,page},{1,own} }) == "-?"
+            && run({ {0,copy},{1,page},{2,copy} }) == "?--" && run({ {0,page},{200,copy} }) == "-?" && run({ {0,own},{1,page},{2,own},{400,page},{401,own} }) == "?---?";
+        printf(ok ? "Kiem tra ban sao Community: dat\n" : "Kiem tra ban sao Community: co loi\n"); return ok;
+    }
+};
 // Link vừa được bấm ở app khác: là file Figma thì nhận, còn lại để trình duyệt lo.
 inline bool clicked(const std::string& url, Link& out) {
     if (hosted(url, "figma.com")) return fileOnWeb(url, out);
