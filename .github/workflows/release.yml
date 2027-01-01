@@ -1,0 +1,45 @@
+# Vào tab Actions, chọn Phát hành, bấm Run workflow: GitHub đóng gói và đăng bản mới.
+# Số phiên bản lấy từ windows/version.h. Đẩy tag v2.3 lên cũng chạy.
+name: Phát hành
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build-mac.sh
+        env: { REPO: "${{ github.repository }}" }
+      - uses: actions/upload-artifact@v4
+        with: { name: mac, path: dist/FigDrop-mac.zip, if-no-files-found: error }
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
+      - run: bash windows/build.sh
+        env: { REPO: "${{ github.repository }}" }
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/FigDrop.exe, if-no-files-found: error }
+  release:
+    needs: [mac, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - name: Đăng bản mới
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          V=$(sed -n 's/^#define VERSION "\(.*\)"/\1/p' windows/version.h)
+          P=$(python3 -c "import plistlib;print(plistlib.load(open('Info.plist','rb'))['CFBundleShortVersionString'])")
+          if [ -z "$V" ] || [ "$V" != "$P" ]; then echo "::error::Số phiên bản hai bên khác nhau: Windows $V, Mac $P"; exit 1; fi
+          if gh release view "v$V" >/dev/null 2>&1; then
+            gh release upload "v$V" out/FigDrop-mac.zip out/FigDrop.exe --clobber
+          else
+            gh release create "v$V" out/FigDrop-mac.zip out/FigDrop.exe --target "$GITHUB_SHA" --title "FigDrop $V" --generate-notes
+          fi
