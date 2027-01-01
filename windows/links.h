@@ -175,7 +175,7 @@ inline bool linkTests() {
         { "https://figma.com.evil.io/design/K/A", {}, 0 }, { "https://dribbble.com/shots", {}, 0 },
     };
     std::vector<std::pair<const char*, const char*>> ck = {
-        { "https://www.figma.com/design/K/nfc_uiux_ios27?node-id=1-2", "figma://design/K/nfc_uiux_ios27?node-id=1-2" },
+        { "https://www.figma.com/design/K/app_mau_ios?node-id=1-2", "figma://design/K/app_mau_ios?node-id=1-2" },
         { "https://www.figma.com/board/K/Jam", "figma://board/K/Jam" }, { "https://www.figma.com/proto/K/App?node-id=1-2", "" },
         { "https://www.figma.com/community/file/1/a", "" }, { "https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
         { "https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },

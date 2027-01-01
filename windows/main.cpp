@@ -10,12 +10,13 @@
 #include <uiautomation.h>
 #include <windowsx.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 #include <map>
 using std::string; using std::wstring; using std::vector;
 
 static const wchar_t* CLS = L"FigDropWindow"; static const wchar_t* SETTINGS = L"Software\\FigDrop"; static const wchar_t* PROGID = L"FigDropURL";
 static const wchar_t* CLIENT = L"Software\\Clients\\StartMenuInternet\\FigDrop"; static const wchar_t* RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP + 1, WM_TAB, WM_UPDATE, T_IDLE = 1 };
+enum { WM_TRAY = WM_APP + 1, WM_TAB, WM_UPDATE, WM_GOT, T_IDLE = 1 };
 
 // ---------- tiện ích ----------
 static wstring wide(const string& s) { int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), 0, 0); wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n); return w; }
@@ -28,6 +29,44 @@ static wstring exePath() { wchar_t b[MAX_PATH * 2]; GetModuleFileNameW(0, b, MAX
 static wstring homeExe() { PWSTR p; if (SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, 0, &p)) return exePath(); wstring s = p; CoTaskMemFree(p); return s + L"\\FigDrop\\FigDrop.exe"; }
 static wstring processName(DWORD pid) { HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid); if (!h) return L""; wchar_t b[1024]; DWORD n = 1024; BOOL ok = QueryFullProcessImageNameW(h, 0, b, &n); CloseHandle(h); if (!ok) return L""; wstring s = b; s = s.substr(s.find_last_of(L'\\') + 1); for (auto& c : s) c = towlower(c); return s; }
 static DWORD parentPid() { DWORD me = GetCurrentProcessId(), r = 0; HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); PROCESSENTRY32W e{ sizeof e }; for (BOOL b = Process32FirstW(h, &e); b; b = Process32NextW(h, &e)) if (e.th32ProcessID == me) r = e.th32ParentProcessID; CloseHandle(h); return r; }
+
+// ---------- cập nhật ----------
+#ifndef API_URL
+#define API_URL "https://api.github.com/repos/" REPO "/releases/latest"
+#define FILE_URL "https://github.com/" REPO "/releases/download/"
+#endif
+struct Release { string version, file, sha; bool ok = false, manual = false; };
+static bool newerThan(const string& a, const string& b) { auto x = split(a, '.'), y = split(b, '.'); for (size_t i = 0; i < std::max(x.size(), y.size()); i++) { int p = i < x.size() ? atoi(x[i].c_str()) : 0, q = i < y.size() ? atoi(y[i].c_str()) : 0; if (p != q) return p > q; } return false; }
+static bool fetch(const string& link, string& body, size_t most) {
+    wstring u = wide(link); URL_COMPONENTS c{ sizeof c }; wchar_t host[256], path[4096]; c.lpszHostName = host; c.dwHostNameLength = 256; c.lpszUrlPath = path; c.dwUrlPathLength = 4096; if (!WinHttpCrackUrl(u.c_str(), 0, 0, &c)) return false;
+    HINTERNET s = WinHttpOpen(L"FigDrop", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0), n = s ? WinHttpConnect(s, host, c.nPort, 0) : 0, r = n ? WinHttpOpenRequest(n, L"GET", path, 0, 0, 0, WINHTTP_FLAG_REFRESH | (c.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)) : 0; bool ok = false; body.clear();
+    if (s) WinHttpSetTimeouts(s, 15000, 15000, 30000, 30000);
+    if (r && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WinHttpReceiveResponse(r, 0)) { DWORD code = 0, z = 4; WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, &code, &z, 0); char b[16384]; DWORD k = 0; ok = code == 200; while (ok) { if (!WinHttpReadData(r, b, sizeof b, &k)) ok = false; else if (!k) break; else { body.append(b, k); if (body.size() > most) ok = false; } } }
+    if (r) WinHttpCloseHandle(r); if (n) WinHttpCloseHandle(n); if (s) WinHttpCloseHandle(s); return ok && !body.empty();
+}
+static string sha256(const string& d) { BCRYPT_ALG_HANDLE a; UCHAR h[32]; if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, 0, 0)) return ""; BCRYPT_HASH_HANDLE x; string out; if (!BCryptCreateHash(a, &x, 0, 0, 0, 0, 0)) { if (!BCryptHashData(x, (PUCHAR)d.data(), (ULONG)d.size(), 0) && !BCryptFinishHash(x, h, 32, 0)) for (UCHAR c : h) { char t[3]; sprintf(t, "%02x", c); out += t; } BCryptDestroyHash(x); } BCryptCloseAlgorithmProvider(a, 0); return out; }
+static string jsonText(const string& b, const char* key, size_t from, size_t* at = nullptr) { string k = string("\"") + key + "\""; size_t i = b.find(k, from); if (i == string::npos) return ""; i = b.find_first_not_of(" \t\r\n:", i + k.size()); if (i == string::npos || b[i] != '"') return ""; size_t e = b.find('"', i + 1); if (at) *at = e; return e == string::npos ? "" : b.substr(i + 1, e - i - 1); }
+static Release readRelease(const string& b) {
+    Release r; string t = jsonText(b, "tag_name", 0); if (!t.empty() && t[0] == 'v') t = t.substr(1); if (t.empty() || t.find_first_not_of("0123456789.") != string::npos) return r;
+    size_t i = b.find("\"assets\""), e = 0; if (i == string::npos) return r;
+    for (;;) { string n = jsonText(b, "name", i, &e); if (n.empty()) return r; i = e; if (n == "FigDrop.exe") break; }
+    string d = jsonText(b, "digest", i), f = jsonText(b, "browser_download_url", i); if (!starts(d, "sha256:") || !starts(f, FILE_URL)) return r;
+    r.version = t; r.sha = lower(d.substr(7)); r.file = f; r.ok = true; return r;
+}
+static bool updateTests() {
+    string g = string("{\"tag_name\": \"v9.1\",\"assets\":[{\"name\":\"FigDrop-mac.zip\",\"digest\":\"sha256:00\",\"browser_download_url\":\"x\"},{\"name\":\"FigDrop.exe\",\"digest\":\"sha256:AB\",\"browser_download_url\":\"") + FILE_URL + "v9.1/FigDrop.exe\"}]}", bad = swapAll(g, FILE_URL, "https://example.com/"), none = swapAll(g, "sha256:AB", "");
+    Release r = readRelease(g); bool ok = newerThan("2.10", "2.9") && newerThan("2.3", "2.2.9") && !newerThan("2.3", "2.3") && r.ok && r.version == "9.1" && r.sha == "ab" && !readRelease(bad).ok && !readRelease(none).ok && starts(sha256("abc"), "ba7816bf");
+    printf(ok ? "Kiem tra cap nhat: dat\n" : "Kiem tra cap nhat: co loi\n"); return ok;
+}
+static void checkUpdate(HWND to, bool manual) { if (!*REPO) return; std::thread([to, manual] { for (;;) { string b; Release* r = new Release; if (fetch(API_URL, b, 2000000)) *r = readRelease(b); r->manual = manual; if (!PostMessageW(to, WM_UPDATE, 0, (LPARAM)r)) delete r; if (manual) return; Sleep(24 * 3600 * 1000); } }).detach(); }
+// Tải bản mới, đối chiếu mã kiểm tra, rồi chạy nó: bản mới tự đóng bản cũ và chép đè.
+static void downloadUpdate(HWND to, Release r) {
+    std::thread([to, r] {
+        int why = 1; string b; wchar_t dir[MAX_PATH]; GetTempPathW(MAX_PATH, dir); wstring f = wstring(dir) + L"FigDrop-moi.exe";
+        if (fetch(r.file, b, 60000000)) { why = 2; if (sha256(b) == r.sha) { why = 3; if (FILE* o = _wfopen(f.c_str(), L"wb")) { bool w = fwrite(b.data(), 1, b.size(), o) == b.size(); w &= fclose(o) == 0; if (w && (INT_PTR)ShellExecuteW(0, L"open", f.c_str(), L"--updated", 0, SW_SHOWNORMAL) > 32) why = 0; } } }
+        PostMessageW(to, WM_GOT, why, 0);
+    }).detach();
+}
 
 // ---------- trình duyệt mặc định ----------
 static wstring currentBrowserId() {
@@ -102,7 +141,7 @@ static Layer guideFace(int i) {
 struct App {
     HWND wnd = 0; Island is; HDC mem = 0; HBITMAP bmp = 0; uint32_t* bits = nullptr; int pw = 0, ph = 0; POINT at{}; RECT mon{};
     vector<Link> offered; bool pressed = false, trying = false, guiding = false, zone = false, dragIn = false, shown = false; int step = -1;
-    DWORD clipSeq = 0;  string curTab; std::map<string, DWORD> asked; bool tabBusy = false; ULONGLONG lastTab = 0; LARGE_INTEGER freq{}, last{}; string newer;
+    DWORD clipSeq = 0;  string curTab; std::map<string, DWORD> asked; bool tabBusy = false; ULONGLONG lastTab = 0; LARGE_INTEGER freq{}, last{}; Release rel; bool offerUp = false, loading = false;
 
     void pickMonitor() {
         POINT p; GetCursorPos(&p); HMONITOR m = MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY); MONITORINFO mi{ sizeof mi }; GetMonitorInfoW(m, &mi); mon = mi.rcMonitor;
@@ -122,14 +161,19 @@ struct App {
     void showZone() { pickMonitor(); std::fill(bits, bits + (size_t)pw * ph, 0u); int hh = (int)(180 * S); std::fill(bits, bits + (size_t)pw * hh, 0x01000000u); zone = true; shown = false; push(); zone = true; }
     void setup() {
         QueryPerformanceFrequency(&freq); BOOL an = TRUE; SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &an, 0); is.calm = !an;
-        is.snapshot = [this] { snapshot(); }; is.onHidden = [this] { hide(); offered.clear(); guiding = false; };
-        is.onExpire = [this] { if (trying) { trying = false; guide(0); } else offered.clear(); };
+        is.snapshot = [this] { snapshot(); }; is.onHidden = [this] { hide(); offered.clear(); offerUp = false; guiding = false; };
+        is.onExpire = [this] { if (trying) { trying = false; guide(0); } else { offered.clear(); offerUp = false; } };
     }
     void start() { QueryPerformanceCounter(&last); }
-    void ask(const vector<Link>& v, const wstring& d) { offered = v; bool f = is.wake(); start(); wstring n = v.size() == 1 ? wide(v[0].name) : std::to_wstring(v.size()) + L" file Figma"; is.doOffer(rowFace(iconFor(v[0]), n, d, false, true, 380, 68), 380, 68, 6, true, f); }
+    void ask(const vector<Link>& v, const wstring& d) { offered = v; offerUp = false; bool f = is.wake(); start(); wstring n = v.size() == 1 ? wide(v[0].name) : std::to_wstring(v.size()) + L" file Figma"; is.doOffer(rowFace(iconFor(v[0]), n, d, false, true, 380, 68), 380, 68, 6, true, f); }
     void hello() { offered.clear(); bool f = is.wake(); start(); is.doOffer(rowFace(icons::link(), L"FigDrop đã sẵn sàng", L"Copy hoặc kéo link Figma lên đây", false, false, 380, 68), 380, 68, 3.5f, false, f); }
-    void finish(const wstring& t, const wstring& d, bool ok, bool web = false, float x = -1e6f, float y = 0) { offered.clear(); bool f = is.wake(); start(); is.doDone(rowFace(ok ? web ? icons::globe() : icons::ok() : icons::no(), t, d, true, false, 310, 68), ok, f, x, y); }
+    void finish(const wstring& t, const wstring& d, bool ok, bool web = false, float x = -1e6f, float y = 0) { offered.clear(); offerUp = false; bool f = is.wake(); start(); is.doDone(rowFace(ok ? web ? icons::globe() : icons::ok() : icons::no(), t, d, true, false, 310, 68), ok, f, x, y); }
     void guide(int i) { bool f = is.wake(); start(); guiding = true; step = i; is.doGuide(guideFace(i), 420, GUIDE_H[i], f); }
+    void offerUpdate() { offered.clear(); bool f = is.wake(); start(); is.doOffer(rowFace(icons::down(), L"Có bản mới " + wide(rel.version), L"Bấm để cập nhật, app tự mở lại", false, true, 380, 68), 380, 68, 10, true, f); offerUp = true; }
+    void install() { if (loading) return; loading = true; offerUp = false; bool f = is.wake(); start(); is.doOffer(rowFace(icons::down(), L"Đang tải bản " + wide(rel.version), L"App sẽ tự mở lại sau giây lát", false, false, 380, 68), 380, 68, 60, false, f); downloadUpdate(wnd, rel); }
+    void onUpdate(const Release& r) { if (!r.ok) { if (r.manual) finish(L"Chưa kiểm tra được", L"Thử lại khi có mạng", false); return; } bool isNew = newerThan(r.version, VERSION); rel = isNew ? r : Release(); if (r.manual) { if (isNew) offerUpdate(); else finish(L"Đang là bản mới nhất", L"FigDrop " + wide(VERSION), true); } }
+    void onGot(int why) { if (!why) return; loading = false; if (why == 3) { finish(L"Chưa tự thay được app", L"Mình mở trang tải để bạn cài tay", false); openWeb("https://github.com/" REPO "/releases/latest"); } else finish(why == 1 ? L"Chưa tải được bản mới" : L"File tải về không đúng", why == 1 ? L"Kiểm tra mạng rồi thử lại" : L"Bản cũ vẫn giữ nguyên", false); }
+    void announce() { if (!rel.ok || loading || guiding || dragIn || zone || is.mode != Island::hidden || !flag(L"guided", false) || utf8(regGet(HKEY_CURRENT_USER, SETTINGS, L"announced")) == rel.version) return; regSet(SETTINGS, L"announced", wide(rel.version)); offerUpdate(); }
     Layer boxFace(bool on) { return rowFace(icons::down(), on ? L"Thả ra để mở" : L"Thả link vào đây", L"Mở thẳng trong Figma desktop", on, false, 330, 92); }
 
     void remember(const Link& l) { string all = utf8(regGet(HKEY_CURRENT_USER, SETTINGS, L"recents")), out = l.name + "\t" + l.url + "\n"; int n = 1; for (auto& r : split(all, '\n')) if (n < 8 && r.size() < 200 && r.substr(r.find('\t') + 1) != l.url) { out += r + "\n"; n++; } regSet(SETTINGS, L"recents", wide(out)); }
@@ -179,7 +223,7 @@ struct App {
         bool held = GetAsyncKeyState(VK_LBUTTON) & 0x8000; POINT p; GetCursorPos(&p); static POINT from{}; static bool was = false; if (held && !was) from = p; was = held;
         if (!held) { if (zone && !dragIn) hide(); }
         else if (!shown && !zone && is.mode == Island::hidden && hypotf((float)(p.x - from.x), (float)(p.y - from.y)) > 12) { HMONITOR m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST); MONITORINFO mi{ sizeof mi }; GetMonitorInfoW(m, &mi); int c = (mi.rcMonitor.left + mi.rcMonitor.right) / 2; if (p.y - mi.rcMonitor.top < 170 * S && abs(p.x - c) < 240 * S) showZone(); }
-        lookTab();
+        lookTab(); announce();
     }
     void local(float& x, float& y) { POINT p; GetCursorPos(&p); x = (p.x - at.x) / S; y = (p.y - at.y) / S; }
     bool frame() {
@@ -190,7 +234,7 @@ struct App {
         return true;
     }
     void click(float x, float y) {
-        if (is.mode == Island::offer && is.drop().has(x, y)) { if (trying) open({}, x, y); else if (offered.empty()) is.close(); else { auto v = offered; open(v, x, y); } return; }
+        if (is.mode == Island::offer && is.drop().has(x, y)) { if (trying) open({}, x, y); else if (offerUp) install(); else if (offered.empty()) is.close(); else { auto v = offered; open(v, x, y); } return; }
         if (is.mode != Island::guide) return; int id = is.hit(x, y);
         if (id == 1) { trying = true; Link l; l.name = "Link m\xE1\xBA\xABu"; l.kind = "Figma Design"; ask({ l }, L"Figma Design, bấm để mở"); }
         if (id == 2) guide(step + 1);
@@ -212,13 +256,13 @@ struct App {
     }
     void menu() {
         HMENU m = CreatePopupMenu(); auto add = [&](int id, const wstring& t, bool on = false) { AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), id, t.c_str()); }; auto line = [&] { AppendMenuW(m, MF_SEPARATOR, 0, 0); };
-        if (!newer.empty()) { add(60, L"Có bản mới " + wide(newer) + L", tải về"); line(); }
+        if (rel.ok) { add(60, L"Cập nhật lên bản " + wide(rel.version)); line(); }
         add(1, L"Mở link vừa copy"); auto rec = split(utf8(regGet(HKEY_CURRENT_USER, SETTINGS, L"recents")), '\n');
         if (!rec.empty()) { line(); AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Gần đây"); for (size_t i = 0; i < rec.size(); i++) add(100 + (int)i, swapW(wide(rec[i].substr(0, rec[i].find('\t'))))); add(2, L"Xóa danh sách gần đây"); }
-        line(); add(10, L"Bấm link là mở thẳng Figma", catching()); add(11, L"Hỏi khi lỡ mở file trên web", flag(L"web", false)); add(13, L"Hỏi khi copy link Figma", flag(L"copy", true)); line(); add(12, L"Tự chạy khi mở máy", startsAtLogin()); add(3, L"Xem lại hướng dẫn"); add(4, L"Gỡ cài đặt…"); add(5, L"Thoát");
+        line(); add(10, L"Bấm link là mở thẳng Figma", catching()); add(11, L"Hỏi khi lỡ mở file trên web", flag(L"web", false)); add(13, L"Hỏi khi copy link Figma", flag(L"copy", true)); line(); add(12, L"Tự chạy khi mở máy", startsAtLogin()); add(3, L"Xem lại hướng dẫn"); if (*REPO) add(6, L"Kiểm tra bản mới (đang dùng " + wide(VERSION) + L")"); add(4, L"Gỡ cài đặt…"); add(5, L"Thoát");
         POINT p; GetCursorPos(&p); SetForegroundWindow(wnd); int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, wnd, 0); DestroyMenu(m); start();
         if (id == 1) handle(clipText()); if (id == 2) RegDeleteKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"recents"); if (id == 3) { trying = false; guide(0); } if (id == 4) uninstall(); if (id == 5) DestroyWindow(wnd); if (id >= 10 && id < 20) toggle(id - 10);
-        if (id == 60) openWeb(string("https://github.com/") + REPO + "/releases/latest"); if (id >= 100 && id < 100 + (int)rec.size()) handle(wide(rec[id - 100].substr(rec[id - 100].find('\t') + 1)));
+        if (id == 60) install(); if (id == 6) checkUpdate(wnd, true); if (id >= 100 && id < 100 + (int)rec.size()) handle(wide(rec[id - 100].substr(rec[id - 100].find('\t') + 1)));
     }
     static wstring swapW(wstring s) { wstring o; for (wchar_t c : s) { o += c; if (c == L'&') o += c; } return o; }
 } app;
@@ -244,33 +288,21 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     float x = GET_X_LPARAM(l) / S, y = GET_Y_LPARAM(l) / S;
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_SETCURSOR: { float a, b; app.local(a, b); SetCursor(LoadCursor(0, (app.is.mode == Island::offer && !app.offered.empty()) || app.is.hit(a, b) ? IDC_HAND : IDC_ARROW)); return TRUE; }
+    case WM_SETCURSOR: { float a, b; app.local(a, b); SetCursor(LoadCursor(0, (app.is.mode == Island::offer && (app.offerUp || !app.offered.empty())) || app.is.hit(a, b) ? IDC_HAND : IDC_ARROW)); return TRUE; }
     case WM_LBUTTONDOWN: app.pressed = true; return 0;
     case WM_LBUTTONUP: if (app.pressed) { app.pressed = false; app.click(x, y); } return 0;
     case WM_CLIPBOARDUPDATE: app.onClip(); return 0;
     case WM_TIMER: app.idle(); return 0;
     case WM_TRAY: if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) app.menu(); return 0;
     case WM_TAB: { std::unique_ptr<wstring> s((wstring*)l); app.onTab(*s); return 0; }
-    case WM_UPDATE: { std::unique_ptr<string> s((string*)l); app.newer = *s; return 0; }
+    case WM_UPDATE: { std::unique_ptr<Release> r((Release*)l); app.onUpdate(*r); return 0; }
+    case WM_GOT: app.onGot((int)w); return 0;
     case WM_COPYDATA: { auto c = (COPYDATASTRUCT*)l; string s((const char*)c->lpData, c->cbData); if (c->dwData == 1 || c->dwData == 2) app.clickedLink(s, c->dwData == 2); else if (!app.guiding) app.hello(); return 1; }
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY: tray(NIM_DELETE); RemoveClipboardFormatListener(h); RevokeDragDrop(h); PostQuitMessage(0); return 0;
     } return DefWindowProcW(h, m, w, l);
 }
 
-static bool newerThan(const string& a, const string& b) { auto x = split(a, '.'), y = split(b, '.'); for (size_t i = 0; i < std::max(x.size(), y.size()); i++) { int p = i < x.size() ? atoi(x[i].c_str()) : 0, q = i < y.size() ? atoi(y[i].c_str()) : 0; if (p != q) return p > q; } return false; }
-static void checkUpdate(HWND to) {
-    if (!*REPO) return;
-    std::thread([to] {
-        for (;;) {
-            string body; HINTERNET s = WinHttpOpen(L"FigDrop", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0), c = WinHttpConnect(s, L"api.github.com", 443, 0), r = WinHttpOpenRequest(c, L"GET", (L"/repos/" + wide(REPO) + L"/releases/latest").c_str(), 0, 0, 0, WINHTTP_FLAG_SECURE);
-            if (r && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WinHttpReceiveResponse(r, 0)) { char b[4096]; DWORD n; while (WinHttpReadData(r, b, 4096, &n) && n && body.size() < 2000000) body.append(b, n); }
-            WinHttpCloseHandle(r); WinHttpCloseHandle(c); WinHttpCloseHandle(s);
-            size_t a = body.find("\"tag_name\""); if (a != string::npos) { a = body.find('"', body.find(':', a)); size_t e = body.find('"', a + 1); string t = body.substr(a + 1, e - a - 1); if (!t.empty() && t[0] == 'v') t = t.substr(1); if (t.find_first_not_of("0123456789.") == string::npos && newerThan(t, VERSION)) PostMessageW(to, WM_UPDATE, 0, (LPARAM) new string(t)); }
-            Sleep(24 * 3600 * 1000);
-        }
-    }).detach();
-}
 static void shortcut(const wstring& exe) {
     PWSTR p; if (SHGetKnownFolderPath(FOLDERID_Programs, 0, 0, &p)) return; wstring f = wstring(p) + L"\\FigDrop.lnk"; CoTaskMemFree(p); IShellLinkW* l = 0;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, 0, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&l))) { l->SetPath(exe.c_str()); l->SetDescription(L"FigDrop"); IPersistFile* q; if (SUCCEEDED(l->QueryInterface(IID_IPersistFile, (void**)&q))) { q->Save(f.c_str(), TRUE); q->Release(); } l->Release(); }
@@ -282,7 +314,7 @@ static void shortcut(const wstring& exe) {
 
 int WINAPI wWinMain(HINSTANCE in, HINSTANCE, LPWSTR, int) {
     int n; LPWSTR* a = CommandLineToArgvW(GetCommandLineW(), &n); wstring arg = n > 1 ? a[1] : L"";
-    if (arg == L"--test") return linkTests() ? 0 : 1;
+    if (arg == L"--test") { bool a = linkTests(), b = updateTests(); return a && b ? 0 : 1; }
     if (auto f = (BOOL(WINAPI*)(HANDLE))(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")) f((HANDLE)-4); else SetProcessDPIAware();
     OleInitialize(0);
 #ifdef FIGDROP_SHOTS
@@ -292,7 +324,7 @@ int WINAPI wWinMain(HINSTANCE in, HINSTANCE, LPWSTR, int) {
     if (!url && _wcsicmp(me.c_str(), home.c_str())) {   // chạy file vừa tải: tự chép vào chỗ cố định, thay bản cũ
         if (old) { DWORD pid; GetWindowThreadProcessId(old, &pid); HANDLE p = OpenProcess(SYNCHRONIZE, 0, pid); PostMessageW(old, WM_CLOSE, 0, 0); if (p) { WaitForSingleObject(p, 5000); CloseHandle(p); } }
         CreateDirectoryW(home.substr(0, home.find_last_of(L'\\')).c_str(), 0); bool ok = false; for (int i = 0; i < 20 && !(ok = CopyFileW(me.c_str(), home.c_str(), FALSE)); i++) Sleep(150);
-        if (ok) { shortcut(home); ShellExecuteW(0, L"open", home.c_str(), 0, 0, SW_SHOWNORMAL); return 0; } old = 0;
+        if (ok) { shortcut(home); ShellExecuteW(0, L"open", home.c_str(), arg == L"--updated" ? L"--updated" : 0, 0, SW_SHOWNORMAL); return 0; } old = 0;
     }
     if (old) {
         string s = url ? utf8(arg) : ""; bool fig = url && starts(utf8(processName(parentPid())), "figma"); COPYDATASTRUCT c{ url ? fig ? 2u : 1u : 3u, (DWORD)s.size(), &s[0] };
@@ -300,8 +332,9 @@ int WINAPI wWinMain(HINSTANCE in, HINSTANCE, LPWSTR, int) {
     }
     WNDCLASSEXW c{ sizeof c }; c.lpfnWndProc = proc; c.hInstance = in; c.lpszClassName = CLS; c.hIcon = LoadIconW(in, MAKEINTRESOURCEW(1)); RegisterClassExW(&c);
     app.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLS, L"FigDrop", WS_POPUP, 0, 0, 10, 10, 0, 0, in, 0);
-    app.setup(); rememberBrowser(); tray(NIM_ADD); AddClipboardFormatListener(app.wnd); app.clipSeq = GetClipboardSequenceNumber(); DropTarget d; RegisterDragDrop(app.wnd, &d); SetTimer(app.wnd, T_IDLE, 60, 0); checkUpdate(app.wnd);
-    if (url) app.clickedLink(utf8(arg), starts(utf8(processName(parentPid())), "figma")); else if (!flag(L"guided", false)) app.guide(0); else if (arg != L"--quiet") app.hello();
+    app.setup(); rememberBrowser(); tray(NIM_ADD); AddClipboardFormatListener(app.wnd); app.clipSeq = GetClipboardSequenceNumber(); DropTarget d; RegisterDragDrop(app.wnd, &d); SetTimer(app.wnd, T_IDLE, 60, 0); checkUpdate(app.wnd, false);
+    { wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); DeleteFileW((wstring(t) + L"FigDrop-moi.exe").c_str()); }
+    if (url) app.clickedLink(utf8(arg), starts(utf8(processName(parentPid())), "figma")); else if (!flag(L"guided", false)) app.guide(0); else if (arg == L"--updated") app.finish(L"Đã cập nhật", L"Bạn đang dùng FigDrop " + wide(VERSION), true); else if (arg != L"--quiet") app.hello();
     MSG m; for (;;) {
         bool live = app.is.mode != Island::hidden;
         while (live ? PeekMessageW(&m, 0, 0, 0, PM_REMOVE) : GetMessageW(&m, 0, 0, 0)) { TranslateMessage(&m); DispatchMessageW(&m); if (!live && app.is.mode != Island::hidden) break; }
