@@ -255,6 +255,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var guiding = false
     private var trying = false      // đang thử link mẫu trong hướng dẫn
     private let updates = UpdateChecker()
+    private var offeredUpdate: UpdateChecker.Release?
+    private var installing = false
     private let browserWatcher = BrowserWatcher()
     private let defaults = UserDefaults.standard
 
@@ -282,9 +284,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let guided = defaults.bool(forKey: "guided")
         // Người mới thì đợi tới bước xin quyền trong hướng dẫn rồi mới đọc tab
         if guided, flag("asksOnWeb") { browserWatcher.start() }
+        updates.onFound = { [weak self] in self?.announce($0) }
         updates.start()
+        let before = defaults.string(forKey: "version")
+        defaults.set(updates.current, forKey: "version")
         if openedByLink {
             if place == .corner { showCorner() }
+        } else if guided, let before = before, before != updates.current {
+            if place == .corner { showCorner() }
+            finish("Đã cập nhật", "Bạn đang dùng FigDrop \(updates.current)", ok: true, at: nil)
         } else if guided {
             applyPlace()
         } else {
@@ -345,7 +353,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let view = DropView()
         view.onText = { [weak self] in self?.handle($0, at: nil) }
         view.onClick = { [weak self] in self?.clicked() }
-        view.onReset = { [weak self] in self?.offered = [] }
+        view.onReset = { [weak self] in
+            self?.offered = []
+            self?.offeredUpdate = nil
+        }
         view.makeMenu = { [weak self] in self?.contextMenu() ?? NSMenu() }
         corner = view
         island = nil
@@ -368,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         view.onExpire = { [weak self] in
             guard let self = self else { return }
             self.offered = []
+            self.offeredUpdate = nil
             if self.trying { self.trying = false; self.showGuide(0) }
         }
         view.onHidden = { [weak self, weak view] in
@@ -389,12 +401,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finish(_ title: String, _ detail: String, ok: Bool, web: Bool = false, at point: NSPoint?) {
         offered = []
+        offeredUpdate = nil
         if place == .island {
             let symbol = ok ? (web ? "globe" : "checkmark") : "exclamationmark"
             readyIsland().finish(IslandFace(symbol: symbol, title: title, detail: detail), ok: ok, at: point)
         } else {
             if corner == nil { showCorner() }
             corner?.show(ok ? .success(detail) : .failure(title))
+        }
+    }
+
+    // MARK: Cập nhật
+
+    /// Báo một lần cho mỗi phiên bản. Đang bận việc khác thì đợi.
+    private func announce(_ release: UpdateChecker.Release) {
+        guard defaults.string(forKey: "announced") != release.version else { return }
+        let busy = guiding || installing || watchTimer != nil || !(island == nil || island?.mode == .hidden)
+        guard defaults.bool(forKey: "guided"), !busy else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.announce(release) }
+            return
+        }
+        defaults.set(release.version, forKey: "announced")
+        offer(release)
+    }
+
+    private func offer(_ release: UpdateChecker.Release) {
+        offered = []
+        offeredUpdate = release
+        let title = "Có bản mới \(release.version)"
+        if place == .island {
+            readyIsland().offer(IslandFace(symbol: "arrow.down.circle", title: title,
+                                           detail: "Bấm để cập nhật, app tự mở lại", accessory: .go), seconds: 10)
+        } else {
+            if corner == nil { showCorner() }
+            corner?.show(.offer("bản mới \(release.version)"))
+        }
+    }
+
+    private func install(_ release: UpdateChecker.Release) {
+        guard !installing else { return }
+        installing = true
+        offeredUpdate = nil
+        if place == .island {
+            readyIsland().offer(IslandFace(symbol: "arrow.down.circle", title: "Đang tải bản \(release.version)",
+                                           detail: "App sẽ tự mở lại sau giây lát"), seconds: 60)
+        } else {
+            corner?.show(.hint("Đang tải bản \(release.version)"))
+        }
+        updates.install(release) { [weak self] reason in
+            guard let self = self else { return }
+            self.installing = false
+            switch reason {
+            case .network: self.finish("Chưa tải được bản mới", "Kiểm tra mạng rồi thử lại", ok: false, at: nil)
+            case .damaged: self.finish("File tải về không đúng", "Bản cũ vẫn giữ nguyên", ok: false, at: nil)
+            case .place:
+                self.finish("Chưa tự thay được app", "Mình mở trang tải để bạn cài tay", ok: false, at: nil)
+                if let page = self.updates.page { LinkCatcher.openOnWeb([page]) }
+            }
+        }
+    }
+
+    @objc private func checkUpdate() {
+        updates.check { [weak self] answer in
+            guard let self = self else { return }
+            switch answer {
+            case .newer(let release): self.offer(release)
+            case .latest: self.finish("Đang là bản mới nhất", "FigDrop \(self.updates.current)", ok: true, at: nil)
+            case .failed: self.finish("Chưa kiểm tra được", "Thử lại khi có mạng", ok: false, at: nil)
+            }
         }
     }
 
@@ -445,6 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func ask(_ links: [FigmaLink], detail: String) {
         offered = links
+        offeredUpdate = nil
         let one = links.count == 1 ? links[0] : nil
         let name = one?.name ?? "\(links.count) file Figma"
         if place == .island {
@@ -476,6 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let types = board.types ?? []
         guard !types.contains(.fileURL), types.contains(.URL) || types.contains(.string) else { return }
         offered = []
+        offeredUpdate = nil
         readyIsland().near()
 
         releasedTicks = 0
@@ -582,11 +658,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        if offered.isEmpty { island?.close() } else { open(offered, at: point) }
+        if let release = offeredUpdate { install(release) } else if offered.isEmpty { island?.close() } else { open(offered, at: point) }
     }
 
     private func clicked() {
-        if offered.isEmpty { openClipboard() } else { open(offered, at: nil) }
+        if let release = offeredUpdate { install(release) } else if offered.isEmpty { openClipboard() } else { open(offered, at: nil) }
     }
 
     @objc private func openClipboard() {
@@ -649,8 +725,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func fill(_ menu: NSMenu) {
         menu.removeAllItems()
-        if let version = updates.newer {
-            add("Có bản mới \(version), tải về", #selector(getUpdate), to: menu)
+        if let release = updates.newer {
+            add("Cập nhật lên bản \(release.version)", #selector(getUpdate), to: menu)
             menu.addItem(.separator())
         }
         add("Mở link vừa copy", #selector(openClipboard), to: menu)
@@ -689,6 +765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add("Tự chạy khi mở máy", #selector(toggleLogin), to: menu).state = SMAppService.mainApp.status == .enabled ? .on : .off
         add("Xem lại hướng dẫn", #selector(replayGuide), to: menu)
+        if updates.isReady { add("Kiểm tra bản mới (đang dùng \(updates.current))", #selector(checkUpdate), to: menu) }
         add("Thoát", #selector(quit), to: menu)
     }
 
@@ -750,7 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func getUpdate() {
-        if let page = updates.page { LinkCatcher.openOnWeb([page]) }
+        if let release = updates.newer { install(release) }
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -759,13 +836,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Chạy
 
 if CommandLine.arguments.contains("--test") {
-    exit(runLinkTests() ? 0 : 1)
+    let links = runLinkTests(), update = UpdateChecker.selfTest()
+    exit(links && update ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--status") {
     print("Bắt link khi bấm: " + (LinkCatcher.isOn ? "đang bật" : "đang tắt"))
     exit(0)
 }
+
+if CommandLine.arguments.contains("--update") { UpdateChecker.runFromTerminal() }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

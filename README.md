@@ -24,6 +24,12 @@ Mở link Figma thẳng trong Figma desktop, không qua trình duyệt. Chạy t
 
 App không có máy chủ và không gửi link đi đâu. Nó chỉ hỏi GitHub mỗi ngày một lần xem có bản mới không.
 
+## Cập nhật
+
+Từ bản 2.3, khi có bản mới app sẽ thả ô báo một lần. Bấm vào là app tự tải, kiểm tra file, thay bản cũ rồi mở lại. Muốn xem ngay thì mở menu FigDrop, chọn **Kiểm tra bản mới**. Ai đang dùng 2.2 cần tải và cài tay lên 2.3 một lần.
+
+Sau khi cập nhật, macOS có thể hỏi lại quyền đọc tab trình duyệt.
+
 ## Gỡ
 
 Chọn lại trình duyệt mặc định trước. Mac: thoát app rồi xóa khỏi Applications. Windows: bấm icon FigDrop ở khay, chọn Gỡ cài đặt.

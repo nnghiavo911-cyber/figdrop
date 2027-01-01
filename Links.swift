@@ -166,7 +166,7 @@ func runLinkTests() -> Bool {
     }
 
     let clicks: [(String, String?)] = [
-        ("https://www.figma.com/design/K/nfc_uiux_ios27?node-id=1-2", "figma://design/K/nfc_uiux_ios27?node-id=1-2"),
+        ("https://www.figma.com/design/K/app_mau_ios?node-id=1-2", "figma://design/K/app_mau_ios?node-id=1-2"),
         ("https://www.figma.com/board/K/Jam", "figma://board/K/Jam"),
         ("https://www.figma.com/proto/K/App?node-id=1-2", nil),
         ("https://www.figma.com/community/file/1/a", nil),
