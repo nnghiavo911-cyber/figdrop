@@ -1,0 +1,199 @@
+// Nhận ra link Figma và đổi sang dạng mở thẳng trong app desktop.
+// Cùng luật với bản Mac (Links.swift). Sửa một bên thì sửa cả hai.
+#pragma once
+#include <string>
+#include <vector>
+#include <cctype>
+#include <cstdio>
+
+struct Link {
+    std::string url, name, kind;
+    bool web = false;
+    std::string key() const {
+        if (web) return url;
+        size_t a = url.find("://"); if (a == std::string::npos) return url;
+        size_t b = url.find('/', a + 3); if (b == std::string::npos) return url;
+        size_t c = url.find_first_of("/?", b + 1);
+        return url.substr(b + 1, c == std::string::npos ? c : c - b - 1);
+    }
+};
+enum class Found { none, unsupported, links };
+
+inline std::string lower(std::string s) { for (char& c : s) c = (char)tolower((unsigned char)c); return s; }
+inline bool starts(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+inline std::string swapAll(std::string s, const std::string& a, const std::string& b) {
+    for (size_t i = 0; (i = s.find(a, i)) != std::string::npos; i += b.size()) s.replace(i, a.size(), b);
+    return s;
+}
+inline std::string unescape(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            o += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2;
+        } else o += s[i];
+    }
+    return o;
+}
+inline std::vector<std::string> split(const std::string& s, char c) {
+    std::vector<std::string> v; std::string cur;
+    for (char x : s) { if (x == c) { if (!cur.empty()) v.push_back(cur); cur.clear(); } else cur += x; }
+    if (!cur.empty()) v.push_back(cur);
+    return v;
+}
+inline std::string titleOf(const std::string& slug, const char* fallback) {
+    std::string out;
+    for (auto& w : split(swapAll(unescape(slug), "-", " "), ' ')) out += (out.empty() ? "" : " ") + w;
+    return out.empty() ? fallback : out;
+}
+inline const char* kindLabel(const std::string& k) {
+    if (k == "design" || k == "file" || k == "proto") return "Figma Design";
+    if (k == "board") return "FigJam";
+    if (k == "slides" || k == "deck") return "Figma Slides";
+    if (k == "make") return "Figma Make";
+    if (k == "buzz") return "Figma Buzz";
+    if (k == "site") return "Figma Sites";
+    if (k == "spec") return "Figma";
+    return nullptr;
+}
+
+inline bool convert(const std::string& raw, Link& out) {
+    std::string low = lower(raw), rest;
+    size_t a = low.find("figma.com/");
+    if (a != std::string::npos) rest = raw.substr(a + 10);
+    else if ((a = low.find("figma://")) != std::string::npos) rest = raw.substr(a + 8);
+    else return false;
+    size_t h = rest.find('#'); if (h != std::string::npos) rest = rest.substr(0, h);
+    std::string query; size_t q = rest.find('?');
+    if (q != std::string::npos) { query = rest.substr(q + 1); rest = rest.substr(0, q); }
+    auto path = split(rest, '/');
+    if (path.size() < 2) return false;
+    std::string kind = lower(path[0]);
+    std::string joined; for (auto& p : path) joined += (joined.empty() ? "" : "/") + p;
+    if (kind == "community") {
+        if (path.size() < 3) return false;
+        out = { "https://www.figma.com/" + joined + (query.empty() ? "" : "?" + query), titleOf(path.size() > 3 ? path[3] : "", "Trang Community"), "Community", true };
+        return true;
+    }
+    const char* label = kindLabel(kind);
+    if (!label) return false;
+    bool proto = kind == "proto";   // app desktop không mở prototype: mở file gốc, đúng frame
+    if (proto) joined = "design" + joined.substr(path[0].size());
+    std::string keep;
+    for (auto& item : split(query, '&')) {
+        std::string name = item.substr(0, item.find('='));
+        if (starts(name, "desktop-") || (proto && name != "node-id")) continue;
+        keep += (keep.empty() ? "" : "&") + item;
+    }
+    out = { "figma://" + joined + (keep.empty() ? "" : "?" + keep), titleOf(path.size() > 2 ? path.back() : "", "File Figma"), label, false };
+    return true;
+}
+
+inline std::vector<std::string> findLinks(const std::string& t) {
+    std::vector<std::string> v; std::string low = lower(t);
+    for (size_t i = 0; i < low.size();) {
+        size_t a = low.find("figma.com/", i), b = low.find("figma://", i), s = std::min(a, b);
+        if (s == std::string::npos) break;
+        size_t start = s;
+        if (s == a) {
+            for (const char* p : { "www.", "https://", "http://" }) {
+                size_t n = std::char_traits<char>::length(p);
+                if (start >= n && low.compare(start - n, n, p) == 0) start -= n;
+            }
+        }
+        size_t end = t.find_first_of(" \t\r\n\"'<>()[]", s); if (end == std::string::npos) end = t.size();
+        i = end;
+        if (start > 0) { unsigned char c = t[start - 1]; if (isalnum(c) || c == '_' || c == '.' || c == '-' || c >= 128) { i = s + 8; continue; } }
+        std::string one = t.substr(start, end - start);
+        while (!one.empty() && std::string(".,;:!").find(one.back()) != std::string::npos) one.pop_back();
+        v.push_back(one);
+    }
+    return v;
+}
+
+inline Found parse(const std::string& raw, std::vector<Link>& out) {
+    out.clear();
+    std::string t = swapAll(raw, "&amp;", "&");
+    auto v = findLinks(t);
+    if (v.empty()) v = findLinks(unescape(t));
+    if (v.empty()) return Found::none;
+    for (auto& s : v) {
+        Link l; if (!convert(s, l)) continue;
+        bool dup = false; for (auto& o : out) dup |= o.url == l.url;
+        if (!dup) out.push_back(l);
+    }
+    return out.empty() ? Found::unsupported : Found::links;
+}
+
+inline std::string hostOf(const std::string& url) {
+    size_t a = url.find("://"); if (a == std::string::npos) return "";
+    size_t b = url.find_first_of("/?#", a + 3);
+    std::string h = lower(url.substr(a + 3, b == std::string::npos ? b : b - a - 3));
+    size_t at = h.rfind('@'); if (at != std::string::npos) h = h.substr(at + 1);
+    return h.substr(0, h.find(':'));
+}
+inline bool hosted(const std::string& url, const std::string& d) {
+    std::string h = hostOf(url);
+    return h == d || (h.size() > d.size() && h.compare(h.size() - d.size() - 1, d.size() + 1, "." + d) == 0);
+}
+inline bool fileOnWeb(std::string url, Link& out) {
+    if (url.find("://") == std::string::npos) url = "https://" + url;
+    if (!hosted(url, "figma.com")) return false;
+    size_t s = url.find('/', url.find("://") + 3);
+    if (s == std::string::npos || starts(lower(url.substr(s)), "/proto/")) return false;
+    Link l; if (!convert(url, l) || l.web) return false;
+    out = l; return true;
+}
+// Link vừa được bấm ở app khác: là file Figma thì nhận, còn lại để trình duyệt lo.
+inline bool clicked(const std::string& url, Link& out) {
+    if (hosted(url, "figma.com")) return fileOnWeb(url, out);
+    if (starts(hostOf(url), "accounts.")) return false;
+    bool wrapped = false;
+    for (const char* d : { "larksuite.com", "larkoffice.com", "feishu.cn", "google.com", "slack-redir.net", "safelinks.protection.outlook.com", "l.facebook.com" }) wrapped |= hosted(url, d);
+    std::string low = lower(url);
+    if (!wrapped || low.find("figma.com%2fproto") != std::string::npos || low.find("figma.com/proto") != std::string::npos) return false;
+    std::vector<Link> v;
+    if (parse(url, v) != Found::links || v[0].web) return false;
+    out = v[0]; return true;
+}
+
+inline bool linkTests() {
+    struct C { const char* in; std::vector<std::string> want; int found; };
+    std::vector<C> cs = {
+        { "https://www.figma.com/design/AbC123/My-File?node-id=1-2&t=xyz", { "figma://design/AbC123/My-File?node-id=1-2&t=xyz" }, 2 },
+        { "figma.com/file/K/Old", { "figma://file/K/Old" }, 2 },
+        { "Xem gi\xC3\xBAp m\xC3\xACnh: https://www.figma.com/board/K/Jam. C\xE1\xBA\xA3m \xC6\xA1n", { "figma://board/K/Jam" }, 2 },
+        { "https://figma.com/proto/K/App?page-id=0%3A1&node-id=96-22&scaling=min-zoom", { "figma://design/K/App?node-id=96-22" }, 2 },
+        { "https://www.figma.com/design/K/A?node-id=1-2&desktop-ul-exp-bucket=3", { "figma://design/K/A?node-id=1-2" }, 2 },
+        { "https://www.figma.com/design/K/branch/B/Name?node-id=3-4", { "figma://design/K/branch/B/Name?node-id=3-4" }, 2 },
+        { "https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FDoc", { "figma://design/K/Doc" }, 2 },
+        { "<a href=\"https://www.figma.com/design/K/A?node-id=1-2&amp;m=dev\">x</a>", { "figma://design/K/A?node-id=1-2&m=dev" }, 2 },
+        { "figma://design/K/A?node-id=1-2", { "figma://design/K/A?node-id=1-2" }, 2 },
+        { "https://www.figma.com/design/K/%E1%BB%A8ng-d%E1%BB%A5ng", { "figma://design/K/%E1%BB%A8ng-d%E1%BB%A5ng" }, 2 },
+        { "https://www.figma.com/design/A/1\nhttps://www.figma.com/design/B/2\nhttps://www.figma.com/design/A/1", { "figma://design/A/1", "figma://design/B/2" }, 2 },
+        { "https://www.figma.com/community/file/123/activity-widget", { "https://www.figma.com/community/file/123/activity-widget" }, 2 },
+        { "https://www.figma.com/files/team/1", {}, 1 }, { "https://evil-figma.com/design/K/A", {}, 0 },
+        { "https://figma.com.evil.io/design/K/A", {}, 0 }, { "https://dribbble.com/shots", {}, 0 },
+    };
+    std::vector<std::pair<const char*, const char*>> ck = {
+        { "https://www.figma.com/design/K/nfc_uiux_ios27?node-id=1-2", "figma://design/K/nfc_uiux_ios27?node-id=1-2" },
+        { "https://www.figma.com/board/K/Jam", "figma://board/K/Jam" }, { "https://www.figma.com/proto/K/App?node-id=1-2", "" },
+        { "https://www.figma.com/community/file/1/a", "" }, { "https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
+        { "https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
+        { "https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2" },
+        { "https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fproto%2FK%2FA", "" },
+        { "https://blog.vidu.com/?u=https://www.figma.com/design/K/A", "" }, { "https://notfigma.com/design/K/A", "" },
+    };
+    int ok = 0, n = (int)(cs.size() + ck.size());
+    for (auto& c : cs) {
+        std::vector<Link> v; int f = (int)parse(c.in, v); bool good = f == c.found && v.size() == c.want.size();
+        for (size_t i = 0; good && i < v.size(); i++) good = v[i].url == c.want[i];
+        if (good) ok++; else printf("SAI: %s\n  %d %s\n", c.in, f, v.empty() ? "" : v[0].url.c_str());
+    }
+    for (auto& c : ck) {
+        Link l; std::string got = clicked(c.first, l) ? l.url : "";
+        if (got == c.second) ok++; else printf("SAI khi bam: %s\n  %s\n", c.first, got.c_str());
+    }
+    Link l; convert("https://www.figma.com/design/KEY9/a?x=1", l); n++; if (l.key() == "KEY9") ok++; else printf("SAI key %s\n", l.key().c_str());
+    printf("Kiem tra link: dat %d/%d\n", ok, n);
+    return ok == n;
+}

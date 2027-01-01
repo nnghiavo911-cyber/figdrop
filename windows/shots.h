@@ -1,0 +1,16 @@
+// Chỉ dùng khi kiểm tra: vẽ các trạng thái lên một nền mẫu rồi lưu BMP.
+static void bmpSave(const wstring& f, const uint32_t* p, int w, int h) { BITMAPFILEHEADER a{}; BITMAPINFOHEADER b{ sizeof b, w, -h, 1, 32, BI_RGB }; a.bfType = 0x4d42; a.bfOffBits = sizeof a + sizeof b; a.bfSize = a.bfOffBits + w * h * 4; FILE* o = _wfopen(f.c_str(), L"wb"); fwrite(&a, sizeof a, 1, o); fwrite(&b, sizeof b, 1, o); fwrite(p, 4, (size_t)w * h, o); fclose(o); }
+static int shots(const wstring& dir) {
+    for (int pal = 0; pal < 2; pal++) for (float sc : { 1.5f }) {
+        S = app.is.scale = sc; int w = (int)(Island::W * S), h = (int)(Island::H * S); vector<uint32_t> bg(w * h), o(w * h), c(w * h);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { float u = (float)x / w, v = (float)y / h, q = sinf(u * 9 + v * 7 + sinf(v * 9) * 1.5f), z = sinf((u * 2 - v) * 60) * .05f; V3 g = pal ? V3{ .93f + .05f * q, .95f, .97f - .08f * q } : mix(q > 0 ? V3{ .95f, .45f, .2f } : V3{ .25f, .3f, .85f }, { .9f, .25f, .5f }, fabsf(q)); if (((int)(y / (18 * S)) % 2) && (int)(x / (7 * S)) % 3 && v > .3f) g = mix(g, { 0, 0, 0 }, .12f); bg[y * w + x] = Island::W ? (0xff000000u | (uint32_t)(sat(g.r + z) * 255) << 16 | (uint32_t)(sat(g.g + z) * 255) << 8 | (uint32_t)(sat(g.b + z) * 255)) : 0; }
+        auto fresh = [&](Island& i) { i.scale = S; i.setBackdrop(bg.data(), w, h); LIGHT = i.light; i.wake(); };
+        auto snap = [&](Island& i, const wstring& n) { LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); i.render(o.data()); QueryPerformanceCounter(&b); printf("%ls %.1f ms\n", n.c_str(), (b.QuadPart - a.QuadPart) * 1000. / f.QuadPart); for (int k = 0; k < w * h; k++) { uint32_t s = o[k], d = bg[k], al = 255 - (s >> 24), r = 0xff000000; for (int j = 0; j < 24; j += 8) r |= std::min(255u, ((s >> j & 255) + (d >> j & 255) * al / 255)) << j; c[k] = r; } bmpSave(dir + L"\\" + n + (pal ? L"_l" : L"_d") + L".bmp", c.data(), w, h); };
+        auto run = [&](Island& i, float s) { for (float t = 0; t < s; t += 1 / 60.f) i.tick(1 / 60.f, false, false); };
+        Link l; l.name = "nfc_uiux_ios27"; l.kind = "Figma Design";
+        { Island i; fresh(i); i.doOffer(rowFace(iconFor(l), wide(l.name), L"Figma Design, bấm để mở", false, true, 380, 68), 380, 68, 6, true, true); for (int k = 0; k < 6; k++) { run(i, .07f); snap(i, L"open" + std::to_wstring(k)); } run(i, 1.2f); snap(i, L"offer"); i.wake(); i.doDone(rowFace(icons::ok(), L"Đang mở trong Figma", wide(l.name), true, false, 310, 68), true, false, 400, 48); run(i, .1f); snap(i, L"done0"); run(i, .5f); snap(i, L"done1"); }
+        { Island i; fresh(i); i.doNear(); run(i, .5f); i.follow(300, 190); run(i, .4f); snap(i, L"near"); i.doBox(app.boxFace(false)); run(i, .8f); snap(i, L"box"); i.doLight(true, app.boxFace(true), 300, 80); run(i, .6f); snap(i, L"over"); }
+        { Island i; fresh(i); i.doDone(rowFace(icons::no(), L"Không thấy link Figma", L"Thử lại với link figma.com", true, false, 310, 68), false, true, -1e6f, 0); run(i, 1.2f); snap(i, L"bad"); }
+        for (int g = 0; g < 4; g++) { Island i; fresh(i); i.doGuide(guideFace(g), 420, GUIDE_H[g], true); run(i, 1.2f); snap(i, L"guide" + std::to_wstring(g)); }
+    } return 0;
+}
