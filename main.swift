@@ -602,7 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               !types.contains("org.nspasteboard.TransientType"),
               let text = board.string(forType: .string), text.utf16.count < 4000,
               case .links(let links) = LinkParser.parse(text), let first = links.first else { return }
-        ask(links, detail: first.isWeb ? "Community, mở web để lấy bản sao" : first.kind + ", bấm để mở")
+        ask(links, detail: first.isWeb ? "Community, mở trên web" : first.kind + ", bấm để mở")
     }
 
     // MARK: Lỡ mở file Figma trên web

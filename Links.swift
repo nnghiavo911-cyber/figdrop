@@ -5,10 +5,11 @@ struct FigmaLink: Equatable {
     let url: URL        // figma://design/KEY/Ten-file?node-id=1-2
     let name: String    // "Ten file"
     var kind = "Figma"
-    var isWeb = false   // trang Community: mở trên trình duyệt
+    var isWeb = false   // plugin, widget Community: mở trên trình duyệt
+    var isCommunity: Bool { kind == "Community" }
 
     /// Nhận ra cùng một file dù link khác frame.
-    var key: String { isWeb ? url.absoluteString : url.pathComponents.dropFirst().first ?? url.absoluteString }
+    var key: String { isCommunity ? url.absoluteString : url.pathComponents.dropFirst().first ?? url.absoluteString }
 }
 
 enum LinkResult: Equatable {
@@ -38,7 +39,10 @@ enum LinkParser {
 
     /// Link vừa được bấm: file Figma mở được trong app desktop thì trả về, còn lại để trình duyệt lo.
     static func clicked(_ url: URL) -> FigmaLink? {
-        if hosted(url, by: "figma.com") { return fileOnWeb(url.absoluteString) }
+        if hosted(url, by: "figma.com") {
+            if isCommunityPage(url.absoluteString) { return convert(url.absoluteString).flatMap { $0.isWeb ? nil : $0 } }
+            return fileOnWeb(url.absoluteString)
+        }
         let host = url.host?.lowercased() ?? ""
         guard !host.hasPrefix("accounts."), wrappers.contains(where: { hosted(url, by: $0) }),
               case .links(let links) = parse(url.absoluteString), let first = links.first,
@@ -51,7 +55,7 @@ enum LinkParser {
     static func fileOnWeb(_ text: String) -> FigmaLink? {
         guard let url = URL(string: text), hosted(url, by: "figma.com"),
               url.pathComponents.count > 2, url.pathComponents[1].lowercased() != "proto",
-              let link = convert(text), !link.isWeb else { return nil }
+              let link = convert(text), !link.isCommunity else { return nil }
         return link
     }
 
@@ -102,7 +106,12 @@ enum LinkParser {
         var path = parts.percentEncodedPath.split(separator: "/").map(String.init)
         guard path.count >= 2 else { return nil }
         if path[0].lowercased() == "community", path.count >= 3, let url = parts.url {
-            return FigmaLink(url: url, name: title(path.count > 3 ? path[3] : "", "Trang Community"), kind: "Community", isWeb: true)
+            let name = title(path.count > 3 ? path[3] : "", "Trang Community")
+            // App desktop mở thẳng được trang của file Community, tạo bản sao ngay trong app
+            if path[1].lowercased() == "file", let inApp = URL(string: "figma://" + path.joined(separator: "/")) {
+                return FigmaLink(url: inApp, name: name, kind: "Community")
+            }
+            return FigmaLink(url: url, name: name, kind: "Community", isWeb: true)
         }
         let kind = path[0].lowercased()
         guard fileKinds.contains(kind) else { return nil }
@@ -219,7 +228,8 @@ func runLinkTests() -> Bool {
         ("figma://design/K/A?node-id=1-2", ["figma://design/K/A?node-id=1-2"]),
         ("https://www.figma.com/design/K/%E1%BB%A8ng-d%E1%BB%A5ng", ["figma://design/K/%E1%BB%A8ng-d%E1%BB%A5ng"]),
         ("https://www.figma.com/design/A/1\nhttps://www.figma.com/design/B/2\nhttps://www.figma.com/design/A/1", ["figma://design/A/1", "figma://design/B/2"]),
-        ("https://www.figma.com/community/file/123/activity-widget", ["https://www.figma.com/community/file/123/activity-widget"]),
+        ("https://www.figma.com/community/file/123/activity-widget", ["figma://community/file/123/activity-widget"]),
+        ("https://www.figma.com/community/plugin/5/tool", ["https://www.figma.com/community/plugin/5/tool"]),
         ("https://www.figma.com/files/team/1", []),
         ("https://evil-figma.com/design/K/A", nil),
         ("https://figma.com.evil.io/design/K/A", nil),
@@ -245,7 +255,8 @@ func runLinkTests() -> Bool {
         ("https://www.figma.com/design/K/app_mau_ios?node-id=1-2", "figma://design/K/app_mau_ios?node-id=1-2"),
         ("https://www.figma.com/board/K/Jam", "figma://board/K/Jam"),
         ("https://www.figma.com/proto/K/App?node-id=1-2", nil),
-        ("https://www.figma.com/community/file/1/a", nil),
+        ("https://www.figma.com/community/file/1/a", "figma://community/file/1/a"),
+        ("https://www.figma.com/community/plugin/5/tool", nil),
         ("https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", nil),
         ("https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", nil),
         ("https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2"),
