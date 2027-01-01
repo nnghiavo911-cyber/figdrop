@@ -1,0 +1,187 @@
+import Foundation
+
+/// Một link Figma đã được đổi sang dạng mở thẳng trong app desktop.
+struct FigmaLink: Equatable {
+    let url: URL        // figma://design/KEY/Ten-file?node-id=1-2
+    let name: String    // "Ten file"
+    var kind = "Figma"
+    var isWeb = false   // trang Community: mở trên trình duyệt
+
+    /// Nhận ra cùng một file dù link khác frame.
+    var key: String { isWeb ? url.absoluteString : url.pathComponents.dropFirst().first ?? url.absoluteString }
+}
+
+enum LinkResult: Equatable {
+    case links([FigmaLink])
+    case unsupported    // link Figma, nhưng là trang app desktop không mở được
+    case none           // không có link Figma nào
+}
+
+enum LinkParser {
+    static let fileKinds: Set<String> = [
+        "design", "file", "board", "slides", "make", "proto", "buzz", "site", "deck", "spec",
+    ]
+
+    private static let labels = [
+        "design": "Figma Design", "file": "Figma Design", "proto": "Figma Design", "board": "FigJam",
+        "slides": "Figma Slides", "deck": "Figma Slides", "make": "Figma Make", "buzz": "Figma Buzz", "site": "Figma Sites",
+    ]
+
+    /// Các trang trung gian bọc link lại trước khi chuyển tiếp.
+    private static let wrappers = ["larksuite.com", "larkoffice.com", "feishu.cn", "google.com", "slack-redir.net",
+                                   "safelinks.protection.outlook.com", "l.facebook.com"]
+
+    private static func hosted(_ url: URL, by domain: String) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == domain || host.hasSuffix("." + domain)
+    }
+
+    /// Link vừa được bấm: file Figma mở được trong app desktop thì trả về, còn lại để trình duyệt lo.
+    static func clicked(_ url: URL) -> FigmaLink? {
+        if hosted(url, by: "figma.com") { return fileOnWeb(url.absoluteString) }
+        let host = url.host?.lowercased() ?? ""
+        guard !host.hasPrefix("accounts."), wrappers.contains(where: { hosted(url, by: $0) }),
+              case .links(let links) = parse(url.absoluteString), let first = links.first,
+              !first.isWeb, !url.absoluteString.lowercased().contains("figma.com%2fproto"),
+              !url.absoluteString.lowercased().contains("figma.com/proto") else { return nil }
+        return first
+    }
+
+    /// Địa chỉ đúng là một file Figma trên web. Bản chiếu prototype thì bỏ qua vì xem trên web mới đúng.
+    static func fileOnWeb(_ text: String) -> FigmaLink? {
+        guard let url = URL(string: text), hosted(url, by: "figma.com"),
+              url.pathComponents.count > 2, url.pathComponents[1].lowercased() != "proto",
+              let link = convert(text), !link.isWeb else { return nil }
+        return link
+    }
+
+    private static let pattern = try! NSRegularExpression(
+        pattern: #"(?<![\w.\-])(?:(?:https?://)?(?:www\.)?figma\.com/|figma://)[^\s"'<>()\[\]]+"#,
+        options: [.caseInsensitive])
+
+    static func parse(_ raw: String) -> LinkResult {
+        let text = raw.replacingOccurrences(of: "&amp;", with: "&")
+        var found = matches(in: text)
+        // Link bị bọc trong trang chuyển hướng (Google, Outlook...)
+        if found.isEmpty, let decoded = text.removingPercentEncoding {
+            found = matches(in: decoded)
+        }
+        if found.isEmpty { return .none }
+
+        var links: [FigmaLink] = []
+        for item in found {
+            if let link = convert(item), !links.contains(where: { $0.url == link.url }) {
+                links.append(link)
+            }
+        }
+        return links.isEmpty ? .unsupported : .links(links)
+    }
+
+    private static func matches(in text: String) -> [String] {
+        let range = NSRange(text.startIndex..., in: text)
+        return pattern.matches(in: text, options: [], range: range).compactMap {
+            guard let r = Range($0.range, in: text) else { return nil }
+            return String(text[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!"))
+        }
+    }
+
+    private static func convert(_ string: String) -> FigmaLink? {
+        // Bỏ phần đầu để link web và link figma:// đi chung một đường
+        var rest = string
+        if let r = rest.range(of: "figma.com/", options: .caseInsensitive) {
+            rest = String(rest[r.upperBound...])
+        } else if let r = rest.range(of: "figma://", options: .caseInsensitive) {
+            rest = String(rest[r.upperBound...])
+        }
+        guard let parts = URLComponents(string: "https://www.figma.com/" + rest) else { return nil }
+        var path = parts.percentEncodedPath.split(separator: "/").map(String.init)
+        guard path.count >= 2 else { return nil }
+        if path[0].lowercased() == "community", path.count >= 3, let url = parts.url {
+            return FigmaLink(url: url, name: title(path.count > 3 ? path[3] : "", "Trang Community"), kind: "Community", isWeb: true)
+        }
+        let kind = path[0].lowercased()
+        guard fileKinds.contains(kind) else { return nil }
+
+        // Bỏ tham số theo dõi mà Figma desktop gắn vào khi copy link
+        var query = (parts.percentEncodedQueryItems ?? []).filter { !$0.name.hasPrefix("desktop-") }
+
+        // App desktop không mở link prototype: mở file gốc, đúng frame đó
+        if path[0].lowercased() == "proto" {
+            path[0] = "design"
+            query = query.filter { $0.name == "node-id" }
+        }
+
+        var result = "figma://" + path.joined(separator: "/")
+        if !query.isEmpty {
+            result += "?" + query.map { $0.name + ($0.value.map { "=" + $0 } ?? "") }.joined(separator: "&")
+        }
+        guard let url = URL(string: result) else { return nil }
+
+        let slug = path.count > 2 ? path[path.count - 1] : ""
+        return FigmaLink(url: url, name: title(slug, "File Figma"), kind: labels[kind] ?? "Figma")
+    }
+
+    private static func title(_ slug: String, _ fallback: String) -> String {
+        let name = (slug.removingPercentEncoding ?? slug)
+            .replacingOccurrences(of: "-", with: " ")
+            .split(separator: " ").joined(separator: " ")
+        return name.isEmpty ? fallback : name
+    }
+}
+
+/// Chạy bằng `FigDrop --test`, trình cài đặt gọi trước khi cài.
+func runLinkTests() -> Bool {
+    let cases: [(String, [String]?)] = [
+        ("https://www.figma.com/design/AbC123/My-File?node-id=1-2&t=xyz", ["figma://design/AbC123/My-File?node-id=1-2&t=xyz"]),
+        ("figma.com/file/K/Old", ["figma://file/K/Old"]),
+        ("Xem giúp mình: https://www.figma.com/board/K/Jam. Cảm ơn", ["figma://board/K/Jam"]),
+        ("https://figma.com/proto/K/App?page-id=0%3A1&node-id=96-22&scaling=min-zoom", ["figma://design/K/App?node-id=96-22"]),
+        ("https://www.figma.com/design/K/A?node-id=1-2&desktop-ul-exp-bucket=3", ["figma://design/K/A?node-id=1-2"]),
+        ("https://www.figma.com/design/K/branch/B/Name?node-id=3-4", ["figma://design/K/branch/B/Name?node-id=3-4"]),
+        ("https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FDoc", ["figma://design/K/Doc"]),
+        ("<a href=\"https://www.figma.com/design/K/A?node-id=1-2&amp;m=dev\">x</a>", ["figma://design/K/A?node-id=1-2&m=dev"]),
+        ("figma://design/K/A?node-id=1-2", ["figma://design/K/A?node-id=1-2"]),
+        ("https://www.figma.com/design/K/%E1%BB%A8ng-d%E1%BB%A5ng", ["figma://design/K/%E1%BB%A8ng-d%E1%BB%A5ng"]),
+        ("https://www.figma.com/design/A/1\nhttps://www.figma.com/design/B/2\nhttps://www.figma.com/design/A/1", ["figma://design/A/1", "figma://design/B/2"]),
+        ("https://www.figma.com/community/file/123/activity-widget", ["https://www.figma.com/community/file/123/activity-widget"]),
+        ("https://www.figma.com/files/team/1", []),
+        ("https://evil-figma.com/design/K/A", nil),
+        ("https://figma.com.evil.io/design/K/A", nil),
+        ("https://dribbble.com/shots", nil),
+    ]
+    var ok = true
+    for (input, expected) in cases {
+        let want: LinkResult
+        if let expected {
+            want = expected.isEmpty ? .unsupported : .links(expected.map { FigmaLink(url: URL(string: $0)!, name: "") })
+        } else {
+            want = .none
+        }
+        var got = LinkParser.parse(input)
+        if case .links(let l) = got { got = .links(l.map { FigmaLink(url: $0.url, name: "") }) }
+        if got != want {
+            ok = false
+            print("SAI: \(input)\n  cần  \(want)\n  được \(got)")
+        }
+    }
+
+    let clicks: [(String, String?)] = [
+        ("https://www.figma.com/design/K/nfc_uiux_ios27?node-id=1-2", "figma://design/K/nfc_uiux_ios27?node-id=1-2"),
+        ("https://www.figma.com/board/K/Jam", "figma://board/K/Jam"),
+        ("https://www.figma.com/proto/K/App?node-id=1-2", nil),
+        ("https://www.figma.com/community/file/1/a", nil),
+        ("https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", nil),
+        ("https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", nil),
+        ("https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2"),
+        ("https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fproto%2FK%2FA", nil),
+        ("https://blog.vidu.com/?u=https://www.figma.com/design/K/A", nil),
+        ("https://notfigma.com/design/K/A", nil),
+    ]
+    for (input, want) in clicks {
+        let got = LinkParser.clicked(URL(string: input)!)?.url.absoluteString
+        if got != want { ok = false; print("SAI khi bấm: \(input)\n  cần  \(want ?? "trình duyệt")\n  được \(got ?? "trình duyệt")") }
+    }
+    let total = cases.count + clicks.count
+    print(ok ? "Kiểm tra link: đạt \(total)/\(total)" : "Kiểm tra link: có lỗi")
+    return ok
+}
