@@ -11,7 +11,7 @@ struct Link {
     std::string url, name, kind;
     bool web = false;
     std::string key() const {
-        if (web) return url;
+        if (kind == "Community") return url;
         size_t a = url.find("://"); if (a == std::string::npos) return url;
         size_t b = url.find('/', a + 3); if (b == std::string::npos) return url;
         size_t c = url.find_first_of("/?", b + 1);
@@ -72,6 +72,8 @@ inline bool convert(const std::string& raw, Link& out) {
     std::string joined; for (auto& p : path) joined += (joined.empty() ? "" : "/") + p;
     if (kind == "community") {
         if (path.size() < 3) return false;
+        // App desktop mở thẳng được trang của file Community, tạo bản sao ngay trong app
+        if (lower(path[1]) == "file") { out = { "figma://" + joined, titleOf(path.size() > 3 ? path[3] : "", "Trang Community"), "Community", false }; return true; }
         out = { "https://www.figma.com/" + joined + (query.empty() ? "" : "?" + query), titleOf(path.size() > 3 ? path[3] : "", "Trang Community"), "Community", true };
         return true;
     }
@@ -141,7 +143,7 @@ inline bool fileOnWeb(std::string url, Link& out) {
     if (!hosted(url, "figma.com")) return false;
     size_t s = url.find('/', url.find("://") + 3);
     if (s == std::string::npos || starts(lower(url.substr(s)), "/proto/")) return false;
-    Link l; if (!convert(url, l) || l.web) return false;
+    Link l; if (!convert(url, l) || l.kind == "Community") return false;
     out = l; return true;
 }
 inline bool communityPage(std::string url) {
@@ -176,6 +178,7 @@ struct TabWatch {
 };
 // Link vừa được bấm ở app khác: là file Figma thì nhận, còn lại để trình duyệt lo.
 inline bool clicked(const std::string& url, Link& out) {
+    if (communityPage(url)) return convert(url, out) && !out.web;
     if (hosted(url, "figma.com")) return fileOnWeb(url, out);
     if (starts(hostOf(url), "accounts.")) return false;
     bool wrapped = false;
@@ -201,14 +204,15 @@ inline bool linkTests() {
         { "figma://design/K/A?node-id=1-2", { "figma://design/K/A?node-id=1-2" }, 2 },
         { "https://www.figma.com/design/K/%E1%BB%A8ng-d%E1%BB%A5ng", { "figma://design/K/%E1%BB%A8ng-d%E1%BB%A5ng" }, 2 },
         { "https://www.figma.com/design/A/1\nhttps://www.figma.com/design/B/2\nhttps://www.figma.com/design/A/1", { "figma://design/A/1", "figma://design/B/2" }, 2 },
-        { "https://www.figma.com/community/file/123/activity-widget", { "https://www.figma.com/community/file/123/activity-widget" }, 2 },
+        { "https://www.figma.com/community/file/123/activity-widget", { "figma://community/file/123/activity-widget" }, 2 },
+        { "https://www.figma.com/community/plugin/5/tool", { "https://www.figma.com/community/plugin/5/tool" }, 2 },
         { "https://www.figma.com/files/team/1", {}, 1 }, { "https://evil-figma.com/design/K/A", {}, 0 },
         { "https://figma.com.evil.io/design/K/A", {}, 0 }, { "https://dribbble.com/shots", {}, 0 },
     };
     std::vector<std::pair<const char*, const char*>> ck = {
         { "https://www.figma.com/design/K/app_mau_ios?node-id=1-2", "figma://design/K/app_mau_ios?node-id=1-2" },
         { "https://www.figma.com/board/K/Jam", "figma://board/K/Jam" }, { "https://www.figma.com/proto/K/App?node-id=1-2", "" },
-        { "https://www.figma.com/community/file/1/a", "" }, { "https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
+        { "https://www.figma.com/community/file/1/a", "figma://community/file/1/a" }, { "https://www.figma.com/community/plugin/5/tool", "" }, { "https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
         { "https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
         { "https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2" },
         { "https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fproto%2FK%2FA", "" },

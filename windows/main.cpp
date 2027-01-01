@@ -198,7 +198,7 @@ struct App {
         if (IsClipboardFormatAvailable(skip1) || IsClipboardFormatAvailable(skip2) || !IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
         DWORD pid = 0; GetWindowThreadProcessId(GetClipboardOwner(), &pid); if (starts(utf8(processName(pid)), "figma")) return;   // copy từ Figma là để gửi người khác
         wstring t = clipText(); vector<Link> v; if (t.size() > 4000 || parse(utf8(t), v) != Found::links) return;
-        ask(v, v[0].web ? L"Community, mở web để lấy bản sao" : wide(v[0].kind) + L", bấm để mở");
+        ask(v, v[0].web ? L"Community, mở trên web" : wide(v[0].kind) + L", bấm để mở");
     }
     // Nhận ra tab Figma trong trình duyệt. Chỉ hỏi địa chỉ khi tiêu đề cửa sổ có chữ Figma.
     void lookTab() {
