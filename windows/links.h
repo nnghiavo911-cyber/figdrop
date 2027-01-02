@@ -57,8 +57,13 @@ inline const char* kindLabel(const std::string& k) {
     return nullptr;
 }
 
-inline bool convert(const std::string& raw, Link& out) {
-    std::string low = lower(raw), rest;
+inline bool convert(const std::string& item, Link& out) {
+    std::string raw = item.substr(0, item.find("__;")), low = lower(raw), rest;   // urldefense bọc link giữa hai dấu __
+    size_t em = low.find("figma.com/embed?");   // link nhúng (Notion, Jira...): link thật nằm trong tham số url
+    if (em != std::string::npos) {
+        for (auto& p : split(raw.substr(em + 16), '&')) if (starts(p, "url=")) { std::string in = unescape(p.substr(4)); return lower(in).find("figma.com/embed") == std::string::npos && convert(in, out); }
+        return false;
+    }
     size_t a = low.find("figma.com/");
     if (a != std::string::npos) rest = raw.substr(a + 10);
     else if ((a = low.find("figma://")) != std::string::npos) rest = raw.substr(a + 8);
@@ -84,7 +89,7 @@ inline bool convert(const std::string& raw, Link& out) {
     std::string keep;
     for (auto& item : split(query, '&')) {
         std::string name = item.substr(0, item.find('='));
-        if (starts(name, "desktop-") || (proto && name != "node-id")) continue;
+        if (starts(name, "desktop-") || name == "embed-host" || name == "embed_host" || (proto && name != "node-id")) continue;
         keep += (keep.empty() ? "" : "&") + item;
     }
     out = { "figma://" + joined + (keep.empty() ? "" : "?" + keep), titleOf(path.size() > 2 ? path.back() : "", "File Figma"), label, false };
@@ -98,7 +103,7 @@ inline std::vector<std::string> findLinks(const std::string& t) {
         if (s == std::string::npos) break;
         size_t start = s;
         if (s == a) {
-            for (const char* p : { "www.", "https://", "http://" }) {
+            for (const char* p : { "www.", "embed.", "https://", "http://" }) {
                 size_t n = std::char_traits<char>::length(p);
                 if (start >= n && low.compare(start - n, n, p) == 0) start -= n;
             }
@@ -115,9 +120,10 @@ inline std::vector<std::string> findLinks(const std::string& t) {
 
 inline Found parse(const std::string& raw, std::vector<Link>& out) {
     out.clear();
-    std::string t = swapAll(raw, "&amp;", "&");
+    std::string t = swapAll(swapAll(raw, "&amp;", "&"), "__http", " http");
     auto v = findLinks(t);
-    if (v.empty()) v = findLinks(unescape(t));
+    // Mở từng phần giữa các dấu & để tham số của trang bọc không dính vào link
+    if (v.empty()) for (auto& part : split(t, '&')) for (auto& s : findLinks(unescape(part))) v.push_back(s);
     if (v.empty()) return Found::none;
     for (auto& s : v) {
         Link l; if (!convert(s, l)) continue;
@@ -146,6 +152,7 @@ inline bool fileOnWeb(std::string url, Link& out) {
     Link l; if (!convert(url, l) || l.kind == "Community") return false;
     out = l; return true;
 }
+inline bool bouncedByFigma(const std::string& url) { return url.find("desktop-link-click-timestamp=") != std::string::npos; }
 inline bool communityPage(std::string url) {
     if (url.find("://") == std::string::npos) url = "https://" + url;
     size_t s = url.find('/', url.find("://") + 3);
@@ -164,7 +171,7 @@ struct TabWatch {
         if (!known && now - communityAt < 120) {
             std::string p = l.url.substr(0, l.url.find('?')); size_t a = p.find("://"), b = p.find('/', a + 3), c = b == std::string::npos ? b : p.find('/', b + 1);
             if (c == std::string::npos || c + 1 >= p.size()) { if (waiting != k) { waiting = k; waitSince = now; } if (now - waitSince < 5) return nothing; }
-            else if (lower(p.substr(p.rfind('/'))).find("community") != std::string::npos) { mark(k, now); communityAt = -1e9; return jump; }
+            else if (lower(p.substr(p.rfind('/'))).find("community") != std::string::npos || l.url.find("is-community-duplicate=1") != std::string::npos) { mark(k, now); communityAt = -1e9; return jump; }
         }
         mark(k, now); return known && now - before < 300 ? nothing : ask;
     }
@@ -176,13 +183,35 @@ struct TabWatch {
         printf(ok ? "Kiem tra ban sao Community: dat\n" : "Kiem tra ban sao Community: co loi\n"); return ok;
     }
 };
+// Link rút gọn: cùng danh sách với ShortLinks.swift. Chỉ gọi tới các dịch vụ này.
+inline bool isShort(const std::string& url) {
+    if (!starts(lower(url), "http://") && !starts(lower(url), "https://")) return false;
+    std::string h = hostOf(url); if (starts(h, "www.")) h = h.substr(4);
+    size_t s = url.find('/', url.find("://") + 3); if (s == std::string::npos || s + 1 >= url.size()) return false;
+    for (const char* d : { "bit.ly", "bitly.com", "j.mp", "tinyurl.com", "t.co", "lnkd.in", "rebrand.ly", "cutt.ly", "is.gd", "v.gd",
+        "ow.ly", "buff.ly", "shorturl.at", "rb.gy", "t.ly", "tiny.cc", "dub.sh", "s.id", "bom.so", "by.com.vn",
+        "goo.gl", "gg.gg", "short.gy", "shorten.asia", "fb.me", "figma.fun",
+#ifdef SHORT_TEST
+        SHORT_TEST,
+#endif
+        }) if (h == d) return true;
+    return false;
+}
+inline std::string onlyShort(std::string t) {
+    size_t a = t.find_first_not_of(" \t\r\n"); if (a == std::string::npos) return ""; t = t.substr(a, t.find_last_not_of(" \t\r\n") - a + 1);
+    if (t.size() > 300 || t.find_first_of(" \t\r\n") != std::string::npos) return "";
+    if (t.find("://") == std::string::npos) t = "https://" + t;
+    return isShort(t) ? t : "";
+}
 // Link vừa được bấm ở app khác: là file Figma thì nhận, còn lại để trình duyệt lo.
 inline bool clicked(const std::string& url, Link& out) {
     if (communityPage(url)) return convert(url, out) && !out.web;
     if (hosted(url, "figma.com")) return fileOnWeb(url, out);
     if (starts(hostOf(url), "accounts.")) return false;
     bool wrapped = false;
-    for (const char* d : { "larksuite.com", "larkoffice.com", "feishu.cn", "google.com", "slack-redir.net", "safelinks.protection.outlook.com", "l.facebook.com" }) wrapped |= hosted(url, d);
+    for (const char* d : { "larksuite.com", "larkoffice.com", "feishu.cn", "google.com", "slack-redir.net", "safelinks.protection.outlook.com",
+        "l.facebook.com", "lm.facebook.com", "l.messenger.com", "l.instagram.com", "l.threads.com", "linkedin.com",
+        "youtube.com", "statics.teams.cdn.office.net", "teams.microsoft.com", "urldefense.com", "out.reddit.com", "notion.so" }) wrapped |= hosted(url, d);
     std::string low = lower(url);
     if (!wrapped || low.find("figma.com%2fproto") != std::string::npos || low.find("figma.com/proto") != std::string::npos) return false;
     std::vector<Link> v;
@@ -215,7 +244,15 @@ inline bool linkTests() {
         { "https://www.figma.com/community/file/1/a", "figma://community/file/1/a" }, { "https://www.figma.com/community/plugin/5/tool", "" }, { "https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
         { "https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", "" },
         { "https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2" },
+        { "https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fcommunity%2Ffile%2F1%2Fa&lang=vi-VN&scene=messenger&logParams=%7B%22a%22%7D", "figma://community/file/1/a" },
+        { "https://www.figma.com/design/K/A?node-id=1-2&desktop-link-click-timestamp=17", "figma://design/K/A?node-id=1-2" },
         { "https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fproto%2FK%2FA", "" },
+        { "https://l.messenger.com/l.php?u=https%3A%2F%2Fwww.figma.com%2Fboard%2FK%2FA&h=AT0", "figma://board/K/A" },
+        { "https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fwww%2Efigma%2Ecom%2Fdesign%2FK%2FA&urlhash=x", "figma://design/K/A" },
+        { "https://urldefense.com/v3/__https://www.figma.com/design/K/A?node-id=1-2__;!!abc$", "figma://design/K/A?node-id=1-2" },
+        { "https://embed.figma.com/design/K/A?node-id=1-2&embed-host=notion", "figma://design/K/A?node-id=1-2" },
+        { "https://www.figma.com/embed?embed_host=notion&url=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2" },
+        { "https://www.linkedin.com/in/someone", "" },
         { "https://blog.vidu.com/?u=https://www.figma.com/design/K/A", "" }, { "https://notfigma.com/design/K/A", "" },
     };
     int ok = 0, n = (int)(cs.size() + ck.size());

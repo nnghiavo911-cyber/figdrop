@@ -16,7 +16,7 @@ using std::string; using std::wstring; using std::vector;
 
 static const wchar_t* CLS = L"FigDropWindow"; static const wchar_t* SETTINGS = L"Software\\FigDrop"; static const wchar_t* PROGID = L"FigDropURL";
 static const wchar_t* CLIENT = L"Software\\Clients\\StartMenuInternet\\FigDrop"; static const wchar_t* RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP + 1, WM_TAB, WM_UPDATE, WM_GOT, T_IDLE = 1 };
+enum { WM_TRAY = WM_APP + 1, WM_TAB, WM_UPDATE, WM_GOT, WM_SHORT, T_IDLE = 1 };
 
 // ---------- tiện ích ----------
 static wstring wide(const string& s) { int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), 0, 0); wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n); return w; }
@@ -44,6 +44,31 @@ static bool fetch(const string& link, string& body, size_t most) {
     if (r && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WinHttpReceiveResponse(r, 0)) { DWORD code = 0, z = 4; WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, &code, &z, 0); char b[16384]; DWORD k = 0; ok = code == 200; while (ok) { if (!WinHttpReadData(r, b, sizeof b, &k)) ok = false; else if (!k) break; else { body.append(b, k); if (body.size() > most) ok = false; } } }
     if (r) WinHttpCloseHandle(r); if (n) WinHttpCloseHandle(n); if (s) WinHttpCloseHandle(s); return ok && !body.empty();
 }
+// Hỏi dịch vụ rút gọn link dẫn đi đâu. Không tự đi theo: dừng ngay khi thấy địa chỉ Figma.
+static bool expandShort(string url, Link& out) {
+    for (int hop = 0; hop < 5 && isShort(url); hop++) {
+        wstring u = wide(url); URL_COMPONENTS c{ sizeof c }; wchar_t host[256], path[2048]; c.lpszHostName = host; c.dwHostNameLength = 256; c.lpszUrlPath = path; c.dwUrlPathLength = 2048; if (!WinHttpCrackUrl(u.c_str(), 0, 0, &c)) return false;
+        bool tls = c.nScheme == INTERNET_SCHEME_HTTPS, ok = false; DWORD code = 0, z = 4; string to, body;
+        HINTERNET s = WinHttpOpen(L"FigDrop", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0), n = s ? WinHttpConnect(s, host, c.nPort, 0) : 0, r = n ? WinHttpOpenRequest(n, L"GET", path, 0, 0, 0, tls ? WINHTTP_FLAG_SECURE : 0) : 0;
+        if (s) WinHttpSetTimeouts(s, 3000, 3000, 3000, 3000);
+        DWORD off = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES; if (r) WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off);
+        if (r && WinHttpSendRequest(r, 0, 0, 0, 0, 0, 0) && WinHttpReceiveResponse(r, 0)) {
+            ok = true; WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, &code, &z, 0);
+            wchar_t loc[4096]; DWORD k = sizeof loc; if (code >= 300 && code < 400 && WinHttpQueryHeaders(r, WINHTTP_QUERY_LOCATION, 0, loc, &k, 0)) to = utf8(loc);
+            char b[8192]; if (code == 200) while (WinHttpReadData(r, b, sizeof b, &k) && k && body.size() < 300000) body.append(b, k);
+        }
+        if (r) WinHttpCloseHandle(r); if (n) WinHttpCloseHandle(n); if (s) WinHttpCloseHandle(s);
+        if (!ok) return false;
+        if (to.empty()) { vector<Link> v; if (parse(body, v) != Found::links || v.size() != 1 || v[0].web) return false; out = v[0]; return true; }   // t.co, lnkd.in: trang nhỏ ghi sẵn địa chỉ thật
+        if (to[0] == '/') to = url.substr(0, url.find('/', url.find("://") + 3)) + to;
+        if (clicked(to, out)) return true;
+        url = to;
+    }
+    return false;
+}
+enum ShortFrom { fromClick, fromCopy, fromDrop };
+struct ShortJob { string url; ShortFrom from; DWORD clip; Link link; bool ok = false; };
+static void askShort(HWND to, const string& url, ShortFrom from, DWORD clip = 0) { std::thread([=] { auto j = new ShortJob{ url, from, clip }; j->ok = expandShort(url, j->link); if (!PostMessageW(to, WM_SHORT, 0, (LPARAM)j)) delete j; }).detach(); }
 static string sha256(const string& d) { BCRYPT_ALG_HANDLE a; UCHAR h[32]; if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, 0, 0)) return ""; BCRYPT_HASH_HANDLE x; string out; if (!BCryptCreateHash(a, &x, 0, 0, 0, 0, 0)) { if (!BCryptHashData(x, (PUCHAR)d.data(), (ULONG)d.size(), 0) && !BCryptFinishHash(x, h, 32, 0)) for (UCHAR c : h) { char t[3]; sprintf(t, "%02x", c); out += t; } BCryptDestroyHash(x); } BCryptCloseAlgorithmProvider(a, 0); return out; }
 static string jsonText(const string& b, const char* key, size_t from, size_t* at = nullptr) { string k = string("\"") + key + "\""; size_t i = b.find(k, from); if (i == string::npos) return ""; i = b.find_first_not_of(" \t\r\n:", i + k.size()); if (i == string::npos || b[i] != '"') return ""; size_t e = b.find('"', i + 1); if (at) *at = e; return e == string::npos ? "" : b.substr(i + 1, e - i - 1); }
 static Release readRelease(const string& b) {
@@ -188,16 +213,24 @@ struct App {
         for (size_t i = 2; i < files.size(); i++) launch(files[i]);
     }
     void launch(const Link& l) { AllowSetForegroundWindow(ASFW_ANY); if ((INT_PTR)ShellExecuteW(0, L"open", wide(l.url).c_str(), 0, 0, SW_SHOWNORMAL) <= 32) finish(L"Figma không mở được link", wide(l.name), false); }
-    void handle(const wstring& t, float x = -1e6f, float y = 0) { vector<Link> v; switch (parse(utf8(t), v)) { case Found::none: finish(L"Không thấy link Figma", L"Thử lại với link figma.com", false, false, x, y); break; case Found::unsupported: finish(L"Link chỉ mở được trên web", L"Figma desktop không nhận link này", false, false, x, y); break; default: open(v, x, y); } }
-    void clickedLink(const string& url, bool fromFigma) { Link l; if (!fromFigma && figmaInstalled() && clicked(url, l)) { trying = false; guiding = false; open({ l }); } else if (starts(lower(url), "http://") || starts(lower(url), "https://") || starts(lower(url), "file:")) openWeb(url); else hello(); }
+    void handle(const wstring& t, float x = -1e6f, float y = 0) { string sh = onlyShort(utf8(t)); if (!sh.empty()) { bool f = is.wake(); start(); is.doOffer(rowFace(icons::down(), L"Đang xem link rút gọn", L"Chờ một chút", false, false, 380, 68), 380, 68, 15, false, f); askShort(wnd, sh, fromDrop); return; } vector<Link> v; switch (parse(utf8(t), v)) { case Found::none: finish(L"Không thấy link Figma", L"Thử lại với link figma.com", false, false, x, y); break; case Found::unsupported: finish(L"Link chỉ mở được trên web", L"Figma desktop không nhận link này", false, false, x, y); break; default: open(v, x, y); } }
+    string bounceKey; int bounceCount = 0; ULONGLONG bounceAt = 0;
+    // Figma nhận link bạn bấm rồi đẩy ra trình duyệt thì vẫn đưa vào app. Đẩy trả quá 3 lần liền thì để web.
+    bool mine(const string& url, bool fromFigma, Link& l) { if (fromFigma && !bouncedByFigma(url)) return false; if (!figmaInstalled() || !clicked(url, l)) return false; if (!fromFigma) return true; ULONGLONG n = GetTickCount64(); bounceCount = bounceKey == l.key() && n - bounceAt < 4000 ? bounceCount + 1 : 1; bounceKey = l.key(); bounceAt = n; return bounceCount <= 3; }
+    void clickedLink(const string& url, bool fromFigma) { Link l; if (mine(url, fromFigma, l)) { trying = false; guiding = false; open({ l }); } else if (!fromFigma && figmaInstalled() && isShort(url)) askShort(wnd, url, fromClick); else if (starts(lower(url), "http://") || starts(lower(url), "https://") || starts(lower(url), "file:")) openWeb(url); else hello(); }
 
+    void onShort(const ShortJob& j) {
+        if (j.from == fromClick) { if (j.ok) { trying = false; guiding = false; open({ j.link }); } else openWeb(j.url); }
+        else if (j.from == fromDrop) { if (j.ok) open({ j.link }); else finish(L"Không thấy link Figma", L"Link rút gọn này dẫn đi nơi khác", false); }
+        else if (j.ok && j.clip == clipSeq && !guiding && !dragIn) ask({ j.link }, wide(j.link.kind) + L", bấm để mở");
+    }
     wstring clipText() { wstring s; if (!OpenClipboard(wnd)) return s; if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (auto p = (const wchar_t*)GlobalLock(h)) { s = p; GlobalUnlock(h); } CloseClipboard(); return s; }
     void onClip() {
         static UINT skip1 = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), skip2 = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
         DWORD q = GetClipboardSequenceNumber(); if (q == clipSeq) return; clipSeq = q; if (!flag(L"copy", true) || guiding || dragIn) return;
         if (IsClipboardFormatAvailable(skip1) || IsClipboardFormatAvailable(skip2) || !IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
         DWORD pid = 0; GetWindowThreadProcessId(GetClipboardOwner(), &pid); if (starts(utf8(processName(pid)), "figma")) return;   // copy từ Figma là để gửi người khác
-        wstring t = clipText(); vector<Link> v; if (t.size() > 4000 || parse(utf8(t), v) != Found::links) return;
+        wstring t = clipText(); vector<Link> v; if (string sh = onlyShort(utf8(t)); !sh.empty()) { askShort(wnd, sh, fromCopy, q); return; } if (t.size() > 4000 || parse(utf8(t), v) != Found::links) return;
         ask(v, v[0].web ? L"Community, mở trên web" : wide(v[0].kind) + L", bấm để mở");
     }
     // Nhận ra tab Figma trong trình duyệt. Chỉ hỏi địa chỉ khi tiêu đề cửa sổ có chữ Figma.
@@ -205,7 +238,7 @@ struct App {
         if (!flag(L"web", false) || guiding || tabBusy || GetTickCount64() - lastTab < 800) return; lastTab = GetTickCount64();
         HWND f = GetForegroundWindow(); wchar_t t[512]; GetWindowTextW(f, t, 512); if (!wcsstr(t, L"Figma")) { tabs.current.clear(); return; }
         DWORD pid; GetWindowThreadProcessId(f, &pid); wstring n = processName(pid); bool ok = false;
-        for (auto b : { L"chrome.exe", L"msedge.exe", L"brave.exe", L"browser.exe", L"vivaldi.exe", L"opera.exe", L"arc.exe", L"firefox.exe" }) ok |= n == b; if (!ok) return;
+        for (auto b : { L"chrome.exe", L"msedge.exe", L"brave.exe", L"browser.exe", L"vivaldi.exe", L"opera.exe", L"arc.exe", L"firefox.exe", L"zen.exe", L"librewolf.exe", L"waterfox.exe", L"floorp.exe", L"chromium.exe", L"whale.exe", L"comet.exe", L"dia.exe", L"atlas.exe", L"thorium.exe" }) ok |= n == b; if (!ok) return;
         tabBusy = true; HWND to = wnd;
         std::thread([f, to] {
             wstring* out = new wstring; CoInitializeEx(0, COINIT_MULTITHREADED); IUIAutomation* ui = 0;
@@ -300,6 +333,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TRAY: if (l == WM_RBUTTONUP || l == WM_LBUTTONUP) app.menu(); return 0;
     case WM_TAB: { std::unique_ptr<wstring> s((wstring*)l); app.onTab(*s); return 0; }
     case WM_UPDATE: { std::unique_ptr<Release> r((Release*)l); app.onUpdate(*r); return 0; }
+    case WM_SHORT: { std::unique_ptr<ShortJob> j((ShortJob*)l); app.onShort(*j); return 0; }
     case WM_GOT: app.onGot((int)w); return 0;
     case WM_COPYDATA: { auto c = (COPYDATASTRUCT*)l; string s((const char*)c->lpData, c->cbData); if (c->dwData == 1 || c->dwData == 2) app.clickedLink(s, c->dwData == 2); else if (!app.guiding) app.hello(); return 1; }
     case WM_CLOSE: DestroyWindow(h); return 0;
