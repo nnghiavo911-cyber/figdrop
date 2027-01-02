@@ -257,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updates = UpdateChecker()
     private var offeredUpdate: UpdateChecker.Release?
     private var installing = false
+    private var bounces: (key: String, count: Int, at: Date) = ("", 0, .distantPast)
     private let browserWatcher = BrowserWatcher()
     private let defaults = UserDefaults.standard
 
@@ -600,8 +601,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let types = (board.types ?? []).map { $0.rawValue }
         guard !types.contains("org.nspasteboard.ConcealedType"),
               !types.contains("org.nspasteboard.TransientType"),
-              let text = board.string(forType: .string), text.utf16.count < 4000,
-              case .links(let links) = LinkParser.parse(text), let first = links.first else { return }
+              let text = board.string(forType: .string), text.utf16.count < 4000 else { return }
+        if let short = ShortLinks.only(text) {
+            let count = copyCount
+            ShortLinks.expand(short) { [weak self] link in
+                guard let self = self, let link = link, self.copyCount == count, self.watchTimer == nil, !self.guiding else { return }
+                self.ask([link], detail: link.kind + ", bấm để mở")
+            }
+            return
+        }
+        guard case .links(let links) = LinkParser.parse(text), let first = links.first else { return }
         ask(links, detail: first.isWeb ? "Community, mở trên web" : first.kind + ", bấm để mở")
     }
 
@@ -631,11 +640,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let from = sender.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier } ?? ""
         var figma: [FigmaLink] = [], rest: [URL] = []
         for url in urls {
-            if !from.hasPrefix("com.figma."), figmaApp != nil, let link = LinkParser.clicked(url) {
-                figma.append(link)
+            let fromFigma = from.hasPrefix("com.figma.")
+            let mine = !fromFigma || LinkParser.bouncedByFigma(url)
+            var decision = "web"
+            if mine, figmaApp != nil, let link = LinkParser.clicked(url) {
+                // Figma cứ đẩy trả liên tục: để web, không chuyền qua lại mãi
+                let same = fromFigma && bounces.key == link.key && Date().timeIntervalSince(bounces.at) < 4
+                bounces = (link.key, same ? bounces.count + 1 : 1, Date())
+                if bounces.count > 3 { rest.append(url) } else { figma.append(link); decision = "figma" }
+            } else if !fromFigma, figmaApp != nil, ShortLinks.isShort(url) {
+                decision = "rút gọn"
+                ShortLinks.expand(url) { [weak self] link in
+                    if let link = link { self?.open([link], at: nil) } else { LinkCatcher.openOnWeb([url]) }
+                }
             } else {
                 rest.append(url)
             }
+            // Chỉ ghi ai gửi và đi đâu, không ghi địa chỉ. Xem bằng --status
+            let note = "\(from.isEmpty ? "?" : from) -> \(decision)"
+            defaults.set(((defaults.stringArray(forKey: "clicks") ?? []) + [note]).suffix(5).map { $0 }, forKey: "clicks")
         }
         if !rest.isEmpty { LinkCatcher.openOnWeb(rest) }
         if !figma.isEmpty {
@@ -647,9 +670,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Mở link
 
+    private func busy(_ title: String, _ detail: String) {
+        if place == .island {
+            readyIsland().offer(IslandFace(symbol: "link", title: title, detail: detail), seconds: 6)
+        } else {
+            corner?.show(.hint(title))
+        }
+    }
+
     private func handle(_ text: String, at point: NSPoint?) {
         stopWatchingDrag()
         dragCount = NSPasteboard(name: .drag).changeCount
+        if let short = ShortLinks.only(text) {
+            busy("Đang xem link rút gọn", "Chờ một chút")
+            ShortLinks.expand(short) { [weak self] link in
+                if let link = link { self?.open([link], at: nil) } else { self?.finish("Không thấy link Figma", "Link rút gọn này dẫn đi nơi khác", ok: false, at: nil) }
+            }
+            return
+        }
         switch LinkParser.parse(text) {
         case .none: finish("Không thấy link Figma", "Thử lại với link figma.com", ok: false, at: point)
         case .unsupported: finish("Link này chỉ mở được trên web", "Figma desktop không nhận link này", ok: false, at: point)
@@ -851,6 +889,7 @@ if CommandLine.arguments.contains("--test") {
 
 if CommandLine.arguments.contains("--status") {
     print("Bắt link khi bấm: " + (LinkCatcher.isOn ? "đang bật" : "đang tắt"))
+    print("Link gần đây: " + (UserDefaults.standard.stringArray(forKey: "clicks") ?? []).joined(separator: ", "))
     exit(0)
 }
 

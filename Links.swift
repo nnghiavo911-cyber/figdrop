@@ -29,8 +29,11 @@ enum LinkParser {
     ]
 
     /// Các trang trung gian bọc link lại trước khi chuyển tiếp.
-    private static let wrappers = ["larksuite.com", "larkoffice.com", "feishu.cn", "google.com", "slack-redir.net",
-                                   "safelinks.protection.outlook.com", "l.facebook.com"]
+    private static let wrappers = [
+        "larksuite.com", "larkoffice.com", "feishu.cn", "google.com", "slack-redir.net", "safelinks.protection.outlook.com",
+        "l.facebook.com", "lm.facebook.com", "l.messenger.com", "l.instagram.com", "l.threads.com", "linkedin.com",
+        "youtube.com", "statics.teams.cdn.office.net", "teams.microsoft.com", "urldefense.com", "out.reddit.com", "notion.so",
+    ]
 
     private static func hosted(_ url: URL, by domain: String) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
@@ -54,9 +57,15 @@ enum LinkParser {
     /// Địa chỉ đúng là một file Figma trên web. Bản chiếu prototype thì bỏ qua vì xem trên web mới đúng.
     static func fileOnWeb(_ text: String) -> FigmaLink? {
         guard let url = URL(string: text), hosted(url, by: "figma.com"),
-              url.pathComponents.count > 2, url.pathComponents[1].lowercased() != "proto",
+              url.pathComponents.count > 2 || url.path.lowercased() == "/embed", url.pathComponents[1].lowercased() != "proto",
               let link = convert(text), !link.isCommunity else { return nil }
         return link
+    }
+
+    /// macOS đưa link bạn bấm cho app Figma trước, Figma gắn đuôi này rồi đẩy ra trình duyệt.
+    static func bouncedByFigma(_ url: URL) -> Bool {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .contains { $0.name == "desktop-link-click-timestamp" } == true
     }
 
     static func isCommunityPage(_ text: String) -> Bool {
@@ -65,15 +74,16 @@ enum LinkParser {
     }
 
     private static let pattern = try! NSRegularExpression(
-        pattern: #"(?<![\w.\-])(?:(?:https?://)?(?:www\.)?figma\.com/|figma://)[^\s"'<>()\[\]]+"#,
+        pattern: #"(?<![\w.\-])(?:(?:https?://)?(?:(?:www|embed)\.)?figma\.com/|figma://)[^\s"'<>()\[\]]+"#,
         options: [.caseInsensitive])
 
     static func parse(_ raw: String) -> LinkResult {
         let text = raw.replacingOccurrences(of: "&amp;", with: "&")
         var found = matches(in: text)
         // Link bị bọc trong trang chuyển hướng (Google, Outlook...)
-        if found.isEmpty, let decoded = text.removingPercentEncoding {
-            found = matches(in: decoded)
+        // Mở từng phần giữa các dấu & để tham số của trang bọc không dính vào link
+        if found.isEmpty {
+            found = text.split(separator: "&").flatMap { matches(in: $0.removingPercentEncoding ?? "") }
         }
         if found.isEmpty { return .none }
 
@@ -95,6 +105,13 @@ enum LinkParser {
     }
 
     private static func convert(_ string: String) -> FigmaLink? {
+        // Link nhúng (Notion, Jira...): link thật nằm trong tham số url
+        if string.lowercased().contains("figma.com/embed?"), let inner = URLComponents(string: string)?.queryItems?.first(where: { $0.name == "url" })?.value,
+           !inner.lowercased().contains("figma.com/embed") {
+            return convert(inner)
+        }
+        // urldefense bọc link giữa hai dấu __
+        let string = string.components(separatedBy: "__;")[0]
         // Bỏ phần đầu để link web và link figma:// đi chung một đường
         var rest = string
         if let r = rest.range(of: "figma.com/", options: .caseInsensitive) {
@@ -117,7 +134,7 @@ enum LinkParser {
         guard fileKinds.contains(kind) else { return nil }
 
         // Bỏ tham số theo dõi mà Figma desktop gắn vào khi copy link
-        var query = (parts.percentEncodedQueryItems ?? []).filter { !$0.name.hasPrefix("desktop-") }
+        var query = (parts.percentEncodedQueryItems ?? []).filter { !$0.name.hasPrefix("desktop-") && $0.name != "embed-host" && $0.name != "embed_host" }
 
         // App desktop không mở link prototype: mở file gốc, đúng frame đó
         if path[0].lowercased() == "proto" {
@@ -166,7 +183,7 @@ struct TabWatch {
                 // Tab vừa mở, địa chỉ chưa có tên file: đợi thêm chút
                 if waiting?.key != link.key { waiting = (link.key, now) }
                 if let since = waiting?.since, now.timeIntervalSince(since) < 5 { return .nothing }
-            } else if path[path.count - 1].lowercased().contains("community") {
+            } else if path[path.count - 1].lowercased().contains("community") || link.url.query?.contains("is-community-duplicate=1") == true {
                 mark(link, now)
                 communityAt = nil
                 return .jump(link)
@@ -257,13 +274,23 @@ func runLinkTests() -> Bool {
         ("https://www.figma.com/proto/K/App?node-id=1-2", nil),
         ("https://www.figma.com/community/file/1/a", "figma://community/file/1/a"),
         ("https://www.figma.com/community/plugin/5/tool", nil),
+        ("https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fcommunity%2Ffile%2F1%2Fa&lang=vi-VN&scene=messenger&logParams=%7B%22a%22%7D", "figma://community/file/1/a"),
+        ("https://www.figma.com/design/K/A?node-id=1-2&desktop-link-click-timestamp=17", "figma://design/K/A?node-id=1-2"),
         ("https://www.figma.com/login?redirect=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", nil),
         ("https://accounts.google.com/o?continue=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA", nil),
         ("https://security.larksuite.com/link/safety?target=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2"),
         ("https://www.google.com/url?q=https%3A%2F%2Fwww.figma.com%2Fproto%2FK%2FA", nil),
         ("https://blog.vidu.com/?u=https://www.figma.com/design/K/A", nil),
         ("https://notfigma.com/design/K/A", nil),
+        ("https://l.messenger.com/l.php?u=https%3A%2F%2Fwww.figma.com%2Fboard%2FK%2FA&h=AT0", "figma://board/K/A"),
+        ("https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fwww%2Efigma%2Ecom%2Fdesign%2FK%2FA&urlhash=x", "figma://design/K/A"),
+        ("https://urldefense.com/v3/__https://www.figma.com/design/K/A?node-id=1-2__;!!abc$", "figma://design/K/A?node-id=1-2"),
+        ("https://embed.figma.com/design/K/A?node-id=1-2&embed-host=notion", "figma://design/K/A?node-id=1-2"),
+        ("https://www.figma.com/embed?embed_host=notion&url=https%3A%2F%2Fwww.figma.com%2Fdesign%2FK%2FA%3Fnode-id%3D1-2", "figma://design/K/A?node-id=1-2"),
+        ("https://www.linkedin.com/in/someone", nil),
     ]
+    for (input, want) in [("https://www.figma.com/design/K/A?node-id=1-2&desktop-link-click-timestamp=17", true), ("https://www.figma.com/design/K/A?node-id=1-2", false)]
+    where LinkParser.bouncedByFigma(URL(string: input)!) != want { ok = false; print("SAI khi Figma đẩy link: \(input)") }
     for (input, want) in clicks {
         let got = LinkParser.clicked(URL(string: input)!)?.url.absoluteString
         if got != want { ok = false; print("SAI khi bấm: \(input)\n  cần  \(want ?? "trình duyệt")\n  được \(got ?? "trình duyệt")") }

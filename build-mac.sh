@@ -3,7 +3,7 @@
 # REPO="ten/kho" thì app biết chỗ kiểm tra bản mới (GitHub Actions tự điền).
 cd "$(dirname "$0")" || exit 1
 fail() { echo "LỖI: $1"; exit 1; }
-SRC="main.swift Links.swift Island.swift Browser.swift Guide.swift Update.swift"
+SRC="main.swift Links.swift Island.swift Browser.swift Guide.swift Update.swift ShortLinks.swift"
 T="$(mktemp -d)"; APP="dist/FigDrop.app"; BIN=""
 for A in arm64 x86_64; do
   echo "Đang dịch cho $A..."

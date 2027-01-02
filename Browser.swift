@@ -8,9 +8,12 @@ final class BrowserWatcher {
     private static let chromeLike: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary", "com.brave.Browser",
         "com.microsoft.edgemac", "com.vivaldi.Vivaldi", "company.thebrowser.Browser", "company.thebrowser.dia",
-        "com.coccoc.Coccoc", "com.operasoftware.Opera",
+        "com.coccoc.Coccoc", "com.operasoftware.Opera", "com.operasoftware.OperaGX", "com.google.Chrome.dev",
+        "com.brave.Browser.beta", "com.brave.Browser.nightly", "com.microsoft.edgemac.Beta", "com.microsoft.edgemac.Dev",
+        "com.microsoft.edgemac.Canary", "org.chromium.Chromium", "ru.yandex.desktop.yandex-browser",
+        "com.naver.Whale", "ai.perplexity.comet", "com.openai.atlas", "net.imput.helium",
     ]
-    private static let safariLike: Set<String> = ["com.apple.Safari", "com.apple.SafariTechnologyPreview"]
+    private static let safariLike: Set<String> = ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.kagi.kagimacOS"]
 
     private enum Access { case asking, allowed, denied }
     private var access: [String: Access] = [:]

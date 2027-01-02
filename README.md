@@ -21,6 +21,7 @@ Mở link Figma thẳng trong Figma desktop, không qua trình duyệt. Chạy t
 - Copy link Figma: giọt kính thả xuống, bấm để mở.
 - Kéo link lên mép trên màn hình rồi thả vào ô.
 - Lỡ mở file trên web: giọt kính hỏi có chuyển sang app không.
+- Link rút gọn (bit.ly, tinyurl, t.co...): app hỏi dịch vụ đó xem dẫn đi đâu, là Figma thì mở trong app.
 - Link file Community: mở thẳng trang đó trong Figma desktop, tạo bản sao ngay trong app.
 - Đang xem Community trên web mà bấm **Open in Figma**: bản sao tự nhảy thẳng vào app, không hỏi. Trên Mac, tab web của bản sao tự đóng.
 
